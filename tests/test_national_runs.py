@@ -9,7 +9,6 @@ import tiledb
 
 from alsdb.core.alsdatabase import ALSDatabase
 from alsdb.methods._grid import GridSpec
-from alsdb.products._tiling import _retry_transient as _ORIG_RETRY
 from alsdb.products._tiling import query_to_array
 from alsdb.products.chm import compute_all, compute_dtm
 from alsdb.storage.zarr_store import ALSZarrStore
@@ -181,7 +180,7 @@ def test_registering_again_replaces_an_unfinished_run_but_not_a_completed_one(tm
 
 
 def test_tile_queries_retry_s3_throttling_but_not_other_errors(tmp_path, monkeypatch):
-    import alsdb.products._tiling as tiling
+    from alsdb.utils import retry
 
     db, x, *_ = _array(tmp_path, "throttle")
     real_open = db.open
@@ -194,12 +193,7 @@ def test_tile_queries_retry_s3_throttling_but_not_other_errors(tmp_path, monkeyp
         return real_open(mode)
 
     monkeypatch.setattr(db, "open", flaky)
-    monkeypatch.setattr(
-        tiling,
-        "_retry_transient",
-        lambda fn, **k: tiling.__dict__["_retry_transient_orig"](fn, first_wait=0.01, **k),
-    )
-    monkeypatch.setitem(tiling.__dict__, "_retry_transient_orig", _ORIG_RETRY)
+    monkeypatch.setattr(retry, "_sleep", lambda s: None)
     pts = query_to_array(db, BBOX, YEAR, attributes=("Z",))
     assert len(pts) == len(x) and failures["n"] == 0
 

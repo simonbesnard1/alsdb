@@ -15,12 +15,12 @@ from pathlib import Path
 
 import numpy as np
 import tiledb
-from retry import retry
 
 from alsdb.core.alstile import ALSTile
 from alsdb.methods.classification import ClassificationConfig
 from alsdb.providers.tiledb_provider import TileDBProvider
 from alsdb.tile.tile import Tile
+from alsdb.utils.retry import retry_transient, retrying
 from alsdb.utils.schema import TileDBSchemaConfig, create_schema
 
 logger = logging.getLogger(__name__)
@@ -157,6 +157,7 @@ class ALSDatabase(TileDBProvider):
     # Array lifecycle
     # ------------------------------------------------------------------
 
+    @retrying("read the array CRS")
     def stored_crs(self) -> str | None:
         """Return the CRS stored in array metadata, or ``None`` if not set."""
         if not self.array_exists():
@@ -205,6 +206,7 @@ class ALSDatabase(TileDBProvider):
     # Manifest
     # ------------------------------------------------------------------
 
+    @retrying("read the manifest")
     def load_manifest(self) -> dict[str, dict]:
         """
         Return the ingestion manifest stored in array metadata.
@@ -245,6 +247,7 @@ class ALSDatabase(TileDBProvider):
     # Consolidation
     # ------------------------------------------------------------------
 
+    @retrying("list fragments")
     def fragment_count(self) -> int:
         """Return the current number of fragments in the array."""
         return len(tiledb.array_fragments(self.array_uri, ctx=self.ctx).uri)
@@ -280,9 +283,11 @@ class ALSDatabase(TileDBProvider):
         """
         if mode != "fragments":
             cfg = tiledb.Config({"sm.consolidation.mode": mode})
-            tiledb.consolidate(self.array_uri, config=cfg, ctx=self.ctx)
+            retry_transient(tiledb.consolidate, self.array_uri, config=cfg, ctx=self.ctx,
+                            what=f"consolidate {mode}")  # fmt: skip
             vac_cfg = tiledb.Config({"sm.vacuum.mode": mode})
-            tiledb.vacuum(self.array_uri, config=vac_cfg, ctx=self.ctx)
+            retry_transient(tiledb.vacuum, self.array_uri, config=vac_cfg, ctx=self.ctx,
+                            what=f"vacuum {mode}")  # fmt: skip
             return
 
         # Large fragment sets require the available RAM for tile-offset reads.
@@ -302,32 +307,24 @@ class ALSDatabase(TileDBProvider):
         vac_cfg = tiledb.Config({"sm.vacuum.mode": "fragments"})
         n_frags = self.fragment_count()
         logger.info("Consolidating %d fragments (step_max=%d)…", n_frags, step_max_frags)
-        tiledb.consolidate(self.array_uri, config=cfg, ctx=self.ctx)
-        tiledb.vacuum(self.array_uri, config=vac_cfg, ctx=self.ctx)
+        retry_transient(tiledb.consolidate, self.array_uri, config=cfg, ctx=self.ctx,
+                        what="consolidate fragments")  # fmt: skip
+        retry_transient(tiledb.vacuum, self.array_uri, config=vac_cfg, ctx=self.ctx,
+                        what="vacuum fragments")  # fmt: skip
         logger.info("Consolidation done.")
 
     # ------------------------------------------------------------------
-    # Retry-protected TileDB I/O
+    # Writes (retried after transient S3 failures)
     # ------------------------------------------------------------------
 
-    @retry(
-        (tiledb.TileDBError, ConnectionError),
-        tries=10,
-        delay=5,
-        backoff=3,
-        logger=logger,
-    )
+    # Retried as a whole: a failure before the commit leaves no fragment, so
+    # the write can be made again (see alsdb.utils.retry).
+    @retrying("write points")
     def _write_to_tiledb(self, coords: tuple, data: dict[str, np.ndarray]) -> None:
         with tiledb.open(self.array_uri, mode="w", ctx=self.ctx) as array:
             array[coords] = data
 
-    @retry(
-        (tiledb.TileDBError, ConnectionError),
-        tries=10,
-        delay=5,
-        backoff=3,
-        logger=logger,
-    )
+    @retrying("write array metadata")
     def _write_metadata(self, key: str, value: str) -> None:
         with tiledb.open(self.array_uri, mode="w", ctx=self.ctx) as array:
             array.meta[key] = value

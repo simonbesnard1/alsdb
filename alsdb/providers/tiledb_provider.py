@@ -9,6 +9,8 @@ import os
 
 import tiledb
 
+from alsdb.utils.retry import retry_transient
+
 logger = logging.getLogger(__name__)
 
 
@@ -230,12 +232,14 @@ class TileDBProvider:
         """
         if getattr(self, "_exists", False):
             return True
-        if tiledb.object_type(self.array_uri, ctx=self.ctx) != "array":
+        kind = retry_transient(tiledb.object_type, self.array_uri, ctx=self.ctx, what="array type")
+        if kind != "array":
             return False
         schema_dir = self.array_uri.rstrip("/") + "/__schema"
+        vfs = tiledb.VFS(ctx=self.ctx)
         try:  # object_type also says "array" after a delete (TileDB SC-27854)
-            exists = bool(tiledb.VFS(ctx=self.ctx).ls(schema_dir))
-        except tiledb.TileDBError:
+            exists = bool(retry_transient(vfs.ls, schema_dir, what="list array schema"))
+        except tiledb.TileDBError:  # a throttled listing was retried above
             exists = False
         self._exists = exists
         return exists
@@ -248,9 +252,15 @@ class TileDBProvider:
         """
         if mode == "r" and getattr(self, "_keep_reader", False):
             if getattr(self, "_reader", None) is None:
-                self._reader = tiledb.open(self.array_uri, mode="r", ctx=self.ctx)
+                self._reader = self._open("r")
             return _SharedReader(self)
-        return tiledb.open(self.array_uri, mode=mode, ctx=self.ctx)
+        return self._open(mode)
+
+    def _open(self, mode: str) -> tiledb.Array:
+        # Opening reads every fragment's metadata: many requests, any of
+        # which S3 may throttle or stall (alsdb.utils.retry).
+        return retry_transient(tiledb.open, self.array_uri, mode=mode, ctx=self.ctx,
+                               what=f"open {self.array_uri} ({mode})")  # fmt: skip
 
     def keep_reader_open(self) -> None:
         """Reuse one read handle for every later ``open("r")`` of this provider.
@@ -277,10 +287,15 @@ class TileDBProvider:
 
     @property
     def schema(self) -> tiledb.ArraySchema:
-        """Return (and cache) the array schema."""
+        """Return (and cache) the array schema.
+
+        Loaded on its own: an array open would also read the metadata of
+        every fragment.
+        """
         if self._schema_cache is None:
-            with self.open("r") as arr:
-                self._schema_cache = arr.schema
+            self._schema_cache = retry_transient(
+                tiledb.ArraySchema.load, self.array_uri, ctx=self.ctx, what="load array schema"
+            )
         return self._schema_cache
 
 

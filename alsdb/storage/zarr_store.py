@@ -73,7 +73,8 @@ import threading
 from pathlib import Path
 
 import numpy as np
-from retry import retry
+
+from alsdb.utils.retry import retrying
 
 logger = logging.getLogger(__name__)
 
@@ -102,13 +103,7 @@ def _apply_s3_client_defaults(storage_options: dict) -> dict:
     return opts
 
 
-@retry(
-    (OSError, ConnectionError),
-    tries=10,
-    delay=5,
-    backoff=3,
-    logger=logger,
-)
+@retrying("open Zarr group")
 def _open_group_retrying(path: str, mode: str, storage_options: dict | None = None):
     """Open a Zarr group, retrying on transient S3 failures."""
     import zarr
@@ -376,13 +371,7 @@ class ALSZarrStore:
             ", ".join(var_names),
         )
 
-    @retry(
-        (OSError, ConnectionError),
-        tries=10,
-        delay=5,
-        backoff=3,
-        logger=logger,
-    )
+    @retrying("create Zarr group")
     def ensure_group(
         self,
         variable: str,
@@ -606,13 +595,7 @@ class ALSZarrStore:
     # Writing
     # ------------------------------------------------------------------
 
-    @retry(
-        (OSError, ConnectionError),
-        tries=10,
-        delay=5,
-        backoff=3,
-        logger=logger,
-    )
+    @retrying("write tile")
     def write_tile(
         self,
         variable: str,
@@ -822,13 +805,7 @@ class ALSZarrStore:
     # Introspection
     # ------------------------------------------------------------------
 
-    @retry(
-        (OSError, ConnectionError),
-        tries=10,
-        delay=5,
-        backoff=3,
-        logger=logger,
-    )
+    @retrying("check stored data")
     def has_data(self, variable: str, resolution: float, year: int) -> bool:
         """
         Return True if finite values have been written for this variable/year.
