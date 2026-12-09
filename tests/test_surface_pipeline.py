@@ -295,7 +295,7 @@ def test_source_change_invalidates_cached_product(provider, store, monkeypatch):
 
     options = {"resolution": 10.0, "year": 2021, "bbox": (308000.0, 4688000.0, 309000.0, 4689000.0)}
     compute_chm(provider, store, **options)
-    monkeypatch.setattr(_products, "input_revision", lambda _: "changed")
+    monkeypatch.setattr(_products, "input_revision", lambda *_: "changed")
     with pytest.raises(ValueError, match="different processing"):
         compute_chm(provider, store, **options)
 

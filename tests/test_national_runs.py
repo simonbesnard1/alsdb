@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Trimmed schemas, integer Z, tile-by-index and coordinated (multi-job) product runs."""
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -220,6 +221,59 @@ def test_input_revision_lists_fragment_names_instead_of_reading_their_metadata(
     assert input_revision(db) == before  # metadata consolidation: same input
     db.write(x[:10], y[:10], YEAR, {k: v[:10] for k, v in attrs.items()})
     assert input_revision(db) != before  # a new fragment
+
+
+def test_input_revision_of_a_year_ignores_other_years_and_consolidation(tmp_path):
+    """Ingesting 2023 into a zone array must not invalidate its 2024 products."""
+    from alsdb.products._surfaces import input_revision
+
+    db, x, y, attrs = _array(tmp_path, "years")
+    before = input_revision(db, YEAR)
+    assert before.startswith(f"year {YEAR}: ")
+    db.write(x[:10], y[:10], YEAR - 1, {k: v[:10] for k, v in attrs.items()})  # another year
+    assert input_revision(db, YEAR) == before
+    db.consolidate(mode="fragments")  # same points, new fragments
+    db.consolidate(mode="fragment_meta")
+    assert input_revision(db, YEAR) == before
+    db.write(x[:10], y[:10], YEAR, {k: v[:10] for k, v in attrs.items()})  # this year
+    assert input_revision(db, YEAR) != before
+
+
+def test_input_revision_of_a_year_follows_the_manifest(tmp_path):
+    """Files ingested (or re-ingested) for a year change it; a new manifest entry is enough."""
+    from alsdb.core.alsdatabase import _MANIFEST_PREFIX
+
+    db, *_ = _array(tmp_path, "manifest")
+    before = db.data_revision(YEAR)
+    entry = {"year": YEAR - 1, "n_points": 5, "status": "ok", "ts": "t0"}
+    db._write_metadata(f"{_MANIFEST_PREFIX}other_year.laz", json.dumps(entry))
+    assert db.data_revision(YEAR) == before
+    db._write_metadata(f"{_MANIFEST_PREFIX}this_year.laz", json.dumps({**entry, "year": YEAR}))
+    after = db.data_revision(YEAR)
+    assert after != before
+    db._write_metadata(
+        f"{_MANIFEST_PREFIX}this_year.laz", json.dumps({**entry, "year": YEAR, "ts": "t1"})
+    )
+    assert db.data_revision(YEAR) != after  # re-ingested
+
+
+def test_input_revision_falls_back_to_the_fragments_when_the_array_records_nothing(tmp_path):
+    """An array written without alsdb has neither manifest nor write revisions."""
+    from alsdb.products._surfaces import input_revision
+
+    db, x, y, attrs = _array(tmp_path, "foreign")
+    assert db.data_revision(YEAR - 5) is None
+    before = input_revision(db, YEAR - 5)
+    assert before == input_revision(db)  # all fragments
+    with tiledb.open(db.array_uri, mode="w") as arr:  # a write alsdb does not know about
+        arr[(x[:3], y[:3], np.full(3, YEAR - 5, np.int16))] = _full_row(db, attrs, 3)
+    assert input_revision(db, YEAR - 5) != before
+
+
+def _full_row(db, attrs, n):
+    with tiledb.open(db.array_uri) as arr:
+        names = [arr.schema.attr(i) for i in range(arr.schema.nattr)]
+    return {a.name: attrs[a.name][:n] if a.name in attrs else np.zeros(n, a.dtype) for a in names}
 
 
 def test_a_worker_that_never_exits_does_not_block_the_pool_shutdown():

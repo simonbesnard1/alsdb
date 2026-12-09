@@ -259,7 +259,7 @@ def compute_area_products(
         )
     halo = (config.fill_max_cells + 1) * resolution if chm and config.pit_fill else 0
     tiles = list(grid.tiles(tile_size, max(tile_buffer, baba_radius) + halo))
-    revision = input_revision(provider)
+    revision = input_revision(provider, year)
     base = {
         "algorithm": "area-1",
         "bbox": list(grid.bbox),
@@ -402,7 +402,7 @@ def compute_area_products(
             k=k,
             clumping_index=clumping_index,
         )
-        if input_revision(provider) != revision:
+        if input_revision(provider, year) != revision:
             raise RuntimeError("Input fragments changed during processing; rerun on stable input")
     except Exception:
         for name in needed:

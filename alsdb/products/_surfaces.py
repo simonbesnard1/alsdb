@@ -41,17 +41,25 @@ CHM_VARIABLES = (
 logger = logging.getLogger(__name__)
 
 
-def input_revision(provider):
-    """Fingerprint the array's fragments by name; ingestion/consolidation invalidates reuse.
+def input_revision(provider, year=None):
+    """Fingerprint the input of a product run; a change invalidates reuse.
 
-    A fragment name holds its write timestamps and a unique ID, so the
-    fingerprint changes when fragments are written, consolidated or vacuumed,
-    and not when only fragment metadata or commits are consolidated. It is
-    read from one listing of ``__fragments`` (1,000 names per S3 request):
-    ``tiledb.array_fragments`` reads every fragment's metadata, which on S3
-    took 546 s for 63,118 fragments (8 s for the listing) and, run by every
-    job of a cluster product run, sent millions of requests (HTTP 429).
+    With *year*, and an alsdb array that records what it holds, only the
+    points of that year count (:meth:`ALSDatabase.data_revision`): ingesting
+    another survey year into the same array, or consolidating its fragments,
+    leaves the products of *year* valid. Otherwise all fragments are
+    fingerprinted by name: a fragment name holds its write timestamps and a
+    unique ID, so it changes when fragments are written, consolidated or
+    vacuumed, and not when only fragment metadata or commits are consolidated.
+    The names come from one listing of ``__fragments`` (1,000 names per S3
+    request): ``tiledb.array_fragments`` reads every fragment's metadata, which
+    on S3 took 546 s for 63,118 fragments (8 s for the listing) and, run by
+    every job of a cluster product run, sent millions of requests (HTTP 429).
     """
+    if year is not None and hasattr(provider, "data_revision"):
+        revision = provider.data_revision(int(year))
+        if revision is not None:
+            return f"year {int(year)}: {revision}"
     import hashlib
     import json
 
@@ -234,7 +242,7 @@ def compute_products(provider, store, products, options):
     quality = options.get("quality", True)
     clean_ground = options.get("ground_outlier_removal", True)
     exclude = options.get("dsm_exclude_classes", options.get("exclude_classes", (7, 18)))
-    revision = input_revision(provider)
+    revision = input_revision(provider, year)
     base = {
         "bbox": list(bbox),
         "resolution": resolution,
@@ -369,7 +377,7 @@ def compute_products(provider, store, products, options):
             ground_outlier_removal=clean_ground,
         )
         logger.info("tiles done; checking that the input fragments did not change")
-        if input_revision(provider) != revision:
+        if input_revision(provider, year) != revision:
             raise RuntimeError("Input fragments changed during processing; rerun on stable input")
     except Exception:
         if coordination == "local":  # a failed worker job leaves the shared run running

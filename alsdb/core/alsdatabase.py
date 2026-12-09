@@ -4,11 +4,13 @@
 
 """High-level management of an ALS TileDB database."""
 
+import hashlib
 import json
 import logging
 import os
 import re
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,9 +29,22 @@ logger = logging.getLogger(__name__)
 
 _MANIFEST_KEY = "ingestion_manifest"  # arrays ingested before per-file entries: one JSON
 _MANIFEST_PREFIX = "ingestion_manifest/"  # one metadata key per ingested file
+_WRITE_REVISION_PREFIX = "write_revision/"  # per year: changed by every write()
 _CRS_KEY = "crs"
 
 _EPSG_RE = re.compile(r'AUTHORITY\["EPSG","(\d+)"\]\s*\]?\s*$')
+
+
+def _manifest_from(meta: dict) -> dict[str, dict]:
+    """Return the ingestion manifest held in array metadata *meta* (one entry per file)."""
+    # Arrays written before per-file entries hold the whole manifest in one key.
+    manifest = json.loads(meta.get(_MANIFEST_KEY, "{}"))
+    for key, raw in meta.items():
+        if key.startswith(_MANIFEST_PREFIX):
+            manifest[key[len(_MANIFEST_PREFIX) :]] = json.loads(raw)
+    return manifest
+
+
 _NAME_RE = re.compile(r'(?:PROJCS|GEOGCS)\["([^"]+)"')
 
 
@@ -217,13 +232,35 @@ class ALSDatabase(TileDBProvider):
         if not self.array_exists():
             return {}
         with self.open("r") as arr:
+            return _manifest_from(dict(arr.meta.items()))
+
+    @retrying("read the data revision")
+    def data_revision(self, year: int) -> str | None:
+        """Fingerprint of the points stored for *year*, or None if the array cannot tell.
+
+        Hashes the manifest entries of the files ingested for *year* and the
+        revision :meth:`write` records per year. It changes when points of
+        *year* are written, and not when other years are ingested or fragments
+        are consolidated (the same points), so products of one survey year stay
+        valid while another year of the same array is ingested. None when
+        neither exists (an array written without alsdb): callers then
+        fingerprint all fragments. Reads the array metadata once: 2.4 s for
+        276k manifest entries on S3, where listing the fragments took 31 s.
+        """
+        if not self.array_exists():
+            return None
+        with self.open("r") as arr:
             meta = dict(arr.meta.items())
-        # Arrays written before per-file entries hold the whole manifest in one key.
-        manifest = json.loads(meta.get(_MANIFEST_KEY, "{}"))
-        for key, raw in meta.items():
-            if key.startswith(_MANIFEST_PREFIX):
-                manifest[key[len(_MANIFEST_PREFIX) :]] = json.loads(raw)
-        return manifest
+        records = sorted(
+            (name, entry)
+            for name, entry in _manifest_from(meta).items()
+            if entry.get("year") == year
+        )
+        written = meta.get(f"{_WRITE_REVISION_PREFIX}{year}")
+        if not records and written is None:
+            return None
+        encoded = json.dumps({"files": records, "written": written}, sort_keys=True)
+        return hashlib.sha256(encoded.encode()).hexdigest()
 
     def _save_manifest_entry(self, filename: str, entry: dict) -> None:
         """Record one file: a single small metadata write, whatever the manifest size."""
@@ -374,6 +411,8 @@ class ALSDatabase(TileDBProvider):
             for a in schema_attrs
         }
         self._write_to_tiledb((x, y, year_arr), attrs)
+        # Points written without a manifest entry: mark the year as changed (data_revision).
+        self._write_metadata(f"{_WRITE_REVISION_PREFIX}{int(year)}", uuid.uuid4().hex)
         logger.debug("Wrote %d points (year=%d) to %s", len(x), year, self.array_uri)
 
     def _ingest_tile(
