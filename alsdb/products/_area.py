@@ -350,7 +350,9 @@ def compute_area_products(
         if name == "chm" and quality:
             from alsdb.storage.zarr_store import _res_str
 
-            store._root[_res_str(resolution)]["chm_quality"].attrs["flag_masks"] = QUALITY_FLAGS
+            attrs = store._root[_res_str(resolution)]["chm_quality"].attrs
+            if attrs.get("flag_masks") != QUALITY_FLAGS:  # written once: attributes are one object
+                attrs["flag_masks"] = QUALITY_FLAGS
         store.begin_run(
             name,
             resolution,

@@ -13,6 +13,7 @@ from typing import Protocol, runtime_checkable
 from alsdb.utils.constants import PNOA_TILE_SIZE_M
 
 logger = logging.getLogger(__name__)
+_WARNED_NO_CRS = False  # the missing-CRS warning is logged once per process
 
 # ---------------------------------------------------------------------------
 # Protocol — the interface every tile-name implementation must satisfy
@@ -213,7 +214,12 @@ class GenericTileName:
         # --- CRS ---
         crs_str = _parse_crs(reader_meta.get("srs", {}))
         if crs_str == "EPSG:0":
-            logger.warning(
+            # Once per process: a survey without CRS headers would log every file.
+            global _WARNED_NO_CRS
+            level = logging.DEBUG if _WARNED_NO_CRS else logging.WARNING
+            _WARNED_NO_CRS = True
+            logger.log(
+                level,
                 "%s: no CRS found in the LAZ file header (returned EPSG:0). "
                 "Call db.create(crs='EPSG:XXXX') before ingesting: such tiles then take "
                 "the array's CRS. Without it the array is stored without a valid CRS, "

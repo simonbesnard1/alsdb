@@ -289,21 +289,31 @@ stored as NaN rather than infinity.
 
 ## Provenance and reruns
 
-Every surface product records software/algorithm versions, parameters, source URI,
-visible-fragment fingerprint, optional `source_version`, and run status under
-`processing_runs[year]` in the variable attributes. Changed configurations or
-source fragments require `overwrite=True`; metadata-free legacy products cannot
-be silently reused. Consolidation also changes the conservative source fingerprint.
-Input fragment changes during a run mark the attempt failed. Do not ingest while
-processing a survey.
+Every surface product records a run per year: status (running, complete,
+failed), the settings, software and algorithm versions, source URI, optional
+`source_version`, and a fingerprint of the input. For an alsdb array the input
+fingerprint covers only the points of that year (its manifest entries and
+writes), so ingesting another year or consolidating fragments leaves the
+product valid; other arrays fingerprint their fragment names. A run is stored
+as one small object per product and year (`ALSZarrStore.run_record`; stores
+written before keep it in the array's `processing_runs` attribute, which is
+still read), so jobs of different years never overwrite each other's records.
 
-A failed/interrupted run restarts from the beginning and clears stale slices,
-including old quality layers. It does not claim partially written outputs are
-complete. An all-NoData completed run is recorded and can be reused. `has_data`
-tracks finite writes per variable rather than assuming a shared year coordinate
-means every variable has data. Zarr writes are serialized per resolution within
-one store instance to avoid shared-chunk races. Separate processes/store instances
-must not write the same output concurrently.
+- A completed run with the same settings and input is reused; with other
+  settings or input it raises unless `overwrite=True`. Metadata-free legacy
+  products are never silently reused.
+- An interrupted or failed run resumes: tiles carry completion markers, kept
+  per settings, and only the missing ones are computed. A run with other
+  settings that never finished is simply superseded.
+- The input fingerprint is checked again after the tiles: input that changed
+  during the run fails it. Do not ingest a year while processing it.
+- An all-NoData completed run is recorded and can be reused. `has_data`
+  tracks finite writes per variable.
+
+Many jobs can fill one store with `part=(i, n)`; the last part to finish
+closes the run (see *Large areas: runs in parts* in the processing guide,
+`doc/user/fundamentals.processing.rst`). Otherwise separate processes must
+not write the same output at once.
 
 ## Benchmarking and LAStools reference adapter
 

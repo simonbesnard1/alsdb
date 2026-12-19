@@ -365,7 +365,7 @@ def test_failed_biomass_run_restarts_and_clears_stale_data(provider, store):
 
     with pytest.raises(RuntimeError, match="model failed"):
         compute_area_products(provider, store, model_fn=fail, **options)
-    assert store._root["10m"]["biomass"].attrs["processing_runs"]["2021"]["status"] == "failed"
+    assert store.run_record("biomass", 10.0, 2021)["status"] == "failed"
     compute_area_products(provider, store, model_fn=lambda m: m["h95"], **options)
     assert store.has_data("biomass", 10, 2021)
     compute_area_products(
@@ -376,7 +376,7 @@ def test_failed_biomass_run_restarts_and_clears_stale_data(provider, store):
         **options,
     )
     assert np.isnan(store.to_dataset(10).biomass.values).all()
-    assert store._root["10m"]["biomass"].attrs["processing_runs"]["2021"]["status"] == "complete"
+    assert store.run_record("biomass", 10.0, 2021)["status"] == "complete"
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +418,7 @@ def test_worker_processes_write_the_same_products_as_threads(provider, tmp_path)
     # metadata recorded by the parent: data years, run status, tile markers
     store = outputs["processes"][1]
     assert store._root["5m"]["chm"].attrs["data_years"] == [2021]
-    assert store._root["5m"]["chm"].attrs["processing_runs"]["2021"]["status"] == "complete"
+    assert store.run_record("chm", 5.0, 2021)["status"] == "complete"
     assert store.completed_tiles("chm", 5.0, 2021) == {0, 1, 2, 3}
 
 

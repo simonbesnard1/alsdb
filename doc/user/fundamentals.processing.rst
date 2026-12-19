@@ -10,9 +10,10 @@ write results directly to an :class:`~alsdb.storage.ALSZarrStore`.
 .. important::
 
    All processing functions are **idempotent by default** (``overwrite=False``).
-   If data already exists for the requested variable, resolution, and year the
-   function returns immediately without recomputing. Pass ``overwrite=True`` to
-   force recomputation.
+   If a completed run with the same settings and input exists for the
+   requested variable, resolution, and year, the function returns immediately.
+   An interrupted surface run (DTM, DSM, CHM) resumes: tiles already written
+   are skipped. Pass ``overwrite=True`` to recompute a completed run.
 
 Common preprocessing
 --------------------
@@ -107,7 +108,64 @@ Canopy Height Model / DTM / DSM
   return per cell), ``"tin"``, ``"pitfree"``, ``"spikefree"`` or ``"lastools"``;
   see :ref:`algorithms` and :doc:`../chm_methods`.
 
-Sub-tiles with no returns remain ``NaN`` in the store.
+Sub-tiles with no returns remain ``NaN`` in the store. With an
+:class:`~alsdb.ALSDatabase`, only the tiles holding points of ``year`` (from
+the file extents in its ingestion manifest) are computed, so a sparse survey
+in a large grid costs only its own tiles. ``bbox`` may be omitted: a store
+keeps the grid of its first run (later years line up with it), and a new
+store takes the extent of all points in the array.
+
+.. _fundamentals-parts:
+
+Large areas: runs in parts
+--------------------------
+
+``compute_dtm``, ``compute_dsm``, ``compute_chm`` and ``compute_all`` accept
+``part=(i, n)``: the call computes the i-th of n shares of the year's tiles
+(compact blocks of 20 × 20 tiles), so n jobs, e.g. a Slurm array, fill one
+store side by side. There is nothing to plan before or to finish after:
+
+- every part records the run (settings, software versions, input
+  fingerprint) and writes its tiles; each written tile gets a marker;
+- the part that finds every tile of the year written marks the run complete
+  and adds the year to ``data_years``;
+- rerunning a part, or all of them, computes only the tiles still missing,
+  so the answer to a failed or timed-out job is to run it again.
+
+.. code-block:: python
+
+    import os
+
+    # one Slurm array task: sbatch --array=0-119 ...
+    compute_all(db, store, year=2023, resolution=1.0, tile_size=500.0,
+                method="spikefree", part=(int(os.environ["SLURM_ARRAY_TASK_ID"]), 120),
+                n_workers=int(os.environ["SLURM_CPUS_PER_TASK"]), parallel="processes")
+
+Rules:
+
+- All parts must use the same settings, software and input. A part with
+  other settings starts a run of its own: tile markers are kept per
+  settings, so it never counts the other run's tiles, and the year closes
+  only once one set of settings has written every tile.
+- Run the parts on finished input. Adding points of that year starts a new
+  run, and a part that sees its input change while it works stops with an
+  error. Other years of the same array may be ingested meanwhile.
+- A completed year is never replaced silently: other settings or input then
+  need ``overwrite=True``, which clears the year and so cannot be combined
+  with ``part`` (call once with ``overwrite=True, tile_indices=[]``, then run
+  the parts).
+- ``tile_indices`` restricts a call to those tiles of the grid; the run still
+  only closes once every tile of the year is written.
+
+Memory. Each tile in flight holds its points and rasters: about 1.5 GB plus
+100 bytes per point (measured on 3rd-coverage PNOA tiles of 1-13 million
+points, with a margin), and a worker process also its own open of the array
+(about 12 KB per fragment). With ``n_workers > 1`` the workers are reduced to
+what the largest tile allows in the memory left to the process (the smaller
+of the node's free memory and a cgroup limit, as Slurm sets it), and logged.
+If a worker process is still killed (the kernel's out-of-memory killer), the
+tiles in flight are retried with half the workers, down to one; a tile that
+kills a worker running alone raises an error that names it.
 
 Gap fraction and effective LAI
 --------------------------------

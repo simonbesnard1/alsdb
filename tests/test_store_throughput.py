@@ -52,7 +52,7 @@ def test_interrupted_run_resumes_only_missing_tiles(provider, store, tmp_path, m
     n_tiles = 16  # 1000 m bbox / 250 m tiles
     assert not set(first) & set(second)
     assert len(first) + len(second) == n_tiles
-    assert store._root["10m"]["chm"].attrs["processing_runs"]["2021"]["status"] == "complete"
+    assert store.run_record("chm", 10.0, 2021)["status"] == "complete"
     np.testing.assert_array_equal(store._root["10m"]["chm"][0], reference._root["10m"]["chm"][0])
 
 

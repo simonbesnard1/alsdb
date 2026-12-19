@@ -63,11 +63,11 @@ def test_compare_uses_only_tiles_finished_in_every_candidate(provider, store, tm
 
     compute_chm(provider, store, **OPTS)  # 1000 m bbox, 500 m tiles: 2x2 tiles of 50 px
     chm = _chm(store)
-    arr = store._root["10m"]["chm"]
-    runs = dict(arr.attrs["processing_runs"])
-    runs["2021"] = {**runs["2021"], "status": "running"}
-    arr.attrs["processing_runs"] = runs
-    markers = Path(store.path) / "_alsdb_tiles" / "10m" / "chm" / "2021"
+    record = store.run_record("chm", 10.0, 2021)
+    store._write_record("10m", "chm", 2021, {**record, "status": "running"})
+    markers = (
+        Path(store.path) / "_alsdb_tiles" / "10m" / "chm" / "2021" / record["fingerprint"][:16]
+    )
     for name in ("1", "2", "3"):
         (markers / name).unlink()
     ref = _offset_reference(tmp_path, chm, 0.0)

@@ -114,7 +114,8 @@ def _open_candidate(name, path, variable, resolution, year):
     if year not in times:
         raise ValueError(f"{name}: year {year} not in {path}")
     array = group[variable]
-    run = dict(array.attrs).get("processing_runs", {}).get(str(year))
+    store = ALSZarrStore(str(path), mode="r")
+    run = store.run_record(variable, resolution, year)
     ny, nx = int(attrs["ny"]), int(attrs["nx"])
     if run is None:
         raise ValueError(f"{name}: no run record for {year} in {path}")
@@ -124,7 +125,7 @@ def _open_candidate(name, path, variable, resolution, year):
         done = np.ones(shape, bool)
     else:
         flat = np.zeros(shape[0] * shape[1], bool)
-        finished = ALSZarrStore(str(path), mode="r").completed_tiles(variable, resolution, year)
+        finished = store.completed_tiles(variable, resolution, year)
         flat[[i for i in finished if i < flat.size]] = True
         done = flat.reshape(shape)
     grid = (float(attrs["x_origin"]), float(attrs["y_origin"]), ny, nx)

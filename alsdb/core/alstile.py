@@ -135,6 +135,21 @@ class ALSTile:
         return self._tile.native_bbox
 
     @property
+    def header_bounds(self) -> tuple[float, float, float, float, float, float] | None:
+        """``(min_x, min_y, min_z, max_x, max_y, max_z)`` of the LAS header (native CRS), or None."""
+        return self._tile.header_bounds
+
+    @property
+    def dropped_outside_header(self) -> int:
+        """Points the last read dropped for lying outside the header bounds (corrupt records)."""
+        return self._tile.dropped_outside_header
+
+    @property
+    def reprojects(self) -> bool:
+        """Whether the points are reprojected on reading."""
+        return self._get_out_crs() is not None
+
+    @property
     def target_crs(self) -> str:
         """CRS of the data after ingestion (native or reprojected)."""
         out = self._get_out_crs()

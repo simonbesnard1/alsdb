@@ -29,13 +29,14 @@ The package is dataset-agnostic — CRS, bounding box, and acquisition year are 
 
 | | |
 |---|---|
-| **Scalable ingestion** | Parallel batch ingest; each tile becomes a TileDB fragment |
+| **Scalable ingestion** | Batch ingest in threads or processes, workers sized to memory, local staging; each file becomes one TileDB fragment; resumable after a crash without duplicates; corrupt point records dropped |
 | **Multi-temporal** | X / Y / Year dimensions; repeated surveys stored and queryable independently |
-| **Ingestion manifest** | Tracks CRS, bbox, point count and status; re-ingestion is a no-op by default |
-| **CRS-aware schema** | Domain bounds selected automatically from tile CRS or global fallback |
+| **Ingestion manifest** | Tracks CRS, extent, point count and status; re-ingestion is a no-op by default; products compute only tiles holding points |
+| **CRS-aware schema** | Domain bounds selected automatically from tile CRS or global fallback; optional field selection and integer X/Y/Z (~5 bytes per point) |
 | **Local + S3 storage** | Identical API for filesystem paths and `s3://` URIs (tested on Ceph / RadosGW) |
 | **Zarr gridded output** | CHM, DTM, DSM, AGB, gap fraction, LAI, and LiDAR metrics written directly to Zarr v3; no GeoTIFF intermediates, no mosaic step |
-| **Tiled processing** | All products support `tile_size` / `n_workers` for large areas; parallel writes go to non-overlapping Zarr chunks |
+| **Tiled processing** | All products support `tile_size` / `n_workers` for large areas; parallel writes go to non-overlapping Zarr chunks; workers sized to memory |
+| **Cluster runs** | `part=(i, n)` splits a surface run into n jobs (e.g. a Slurm array) that fill one store; reruns compute only missing tiles, the last part closes the run |
 | **GEDI simulation** | Full-waveform simulation and batch RH metric extraction at GEDI footprint scale |
 | **CLI** | `alsdb ingest` and `alsdb info` commands |
 
@@ -275,7 +276,21 @@ TileDB array (local  /  s3://)
 | `Y` | float64 | UTM northing (m) |
 | `Year` | int16 | Survey year |
 
-18 LAS attributes (Z, Intensity, ReturnNumber, Classification, RGB, …) are stored as TileDB attributes with ZSTD-9 compression. Spatial tile size defaults to 500 × 500 m; domain bounds are selected automatically per CRS. Points are stored in Hilbert order with 100,000 points per data tile (`TileDBSchemaConfig.cell_order`, `capacity`), which halves the write time of a tile against TileDB's row-major default; products do not depend on the stored order, apart from last-bit rounding in waveform energy sums.
+By default all 18 LAS attributes (Z, Intensity, ReturnNumber, Classification, RGB, …) are stored as TileDB attributes with ZSTD-9 compression. Three `TileDBSchemaConfig` options make arrays much smaller, at the same read speed:
+
+- `attributes=(...)` stores only the listed fields (the others read back as zeros);
+- `z_scale=0.001` stores Z as exact integer steps (LAS coordinates are integers times the file's scale);
+- `xy_scale=0.001` stores X and Y the same way, counted from `xy_offset` (default: the domain's lower corner). Writes refuse points off that grid instead of rounding them, and the domain must fit 32-bit steps.
+
+| array (stored fields) | bytes per point |
+|---|---|
+| Brazil sample's survey (Acre 2014), 4 tiles, 305 M points: all fields | 17.1 |
+| … products' fields + `z_scale=0.01` | 7.3 |
+| … + `xy_scale=0.01` | 4.9 (the LAZ: 4.7) |
+| PNOA 3rd coverage, 5–50 points/m²: products' fields + `z_scale=0.001` | 10.3–13.0 |
+| … + `xy_scale=0.001` | 6.8–7.5 |
+
+Points read back identical (X/Y within 1 nm of the LAS coordinates) and reads are as fast. A scale cannot be changed on an existing array: it needs a new array and ingest. Spatial tile size defaults to 500 × 500 m; domain bounds are selected automatically per CRS. Points are stored in Hilbert order with 100,000 points per data tile (`TileDBSchemaConfig.cell_order`, `capacity`), which halves the write time of a tile against TileDB's row-major default; products do not depend on the stored order, apart from last-bit rounding in waveform energy sums.
 
 Each ingested tile becomes a new TileDB **fragment** and one entry of the ingestion manifest in the array metadata. Array metadata is consolidated every `consolidate_every` tiles (default 50). The fragments themselves are left as they are: merging them (`optimize=True`, or `ALSDatabase.optimize()` later) took longer than the ingest in a 100-fragment test and did not make reads faster.
 

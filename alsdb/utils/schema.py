@@ -153,6 +153,16 @@ class TileDBSchemaConfig:
     # the step, as LAS coordinates are (scale 0.01 or 0.001 m): 0.001 halved
     # to quartered Z's bytes on PNOA tiles (4.6-5.5 -> 1.3-1.9 bytes/point).
     z_scale: float | None = None
+    # Store X and Y as integers of this step (m) instead of float64 (4 bytes
+    # each), counted from *xy_offset* (default: the domain's minimum corner).
+    # Exact when every coordinate is a whole number of steps from the offset,
+    # as LAS coordinates are (n * scale + offset) when the step is the file's
+    # scale and the offsets differ by whole steps; bit-identical when they are
+    # equal. On 304 M Brazil points (scale 0.01, offset 0) the trimmed schema
+    # went from 7.3 to 4.9 bytes/point, the size of the LAZ, at the same read
+    # speed. Writes refuse coordinates off this grid instead of rounding them.
+    xy_scale: float | None = None
+    xy_offset: tuple[float, float] | None = None
 
     @classmethod
     def for_crs(cls, crs: str, **kwargs) -> "TileDBSchemaConfig":
@@ -251,20 +261,35 @@ def create_schema(cfg: TileDBSchemaConfig) -> tiledb.ArraySchema:
             return _FILTERS_INT
         return _FILTERS_DEFAULT
 
+    def coord_filters(lo, hi, offset):
+        if cfg.xy_scale is None:
+            return _FILTERS_COORD  # ByteShuffle → Zstd (float64 compatible)
+        if not (np.isfinite(cfg.xy_scale) and cfg.xy_scale > 0):
+            raise ValueError("xy_scale must be finite and positive")
+        steps = max(abs(lo - offset), abs(hi - offset)) / cfg.xy_scale
+        if steps >= 2**31:
+            raise ValueError(
+                f"domain [{lo}, {hi}] spans {steps:.3g} steps of {cfg.xy_scale} from {offset}: "
+                "more than 32-bit integers hold; narrow the domain or set xy_offset inside it"
+            )
+        return tiledb.FilterList([tiledb.FloatScaleFilter(cfg.xy_scale, offset, 4),
+                                  tiledb.ByteShuffleFilter(), tiledb.ZstdFilter(level=9)])  # fmt: skip
+
+    offset_x, offset_y = cfg.xy_offset or (cfg.domain_min_x, cfg.domain_min_y)
     domain = tiledb.Domain(
         tiledb.Dim(
             name="X",
             domain=(cfg.domain_min_x, cfg.domain_max_x),
             tile=cfg.tile_extent_x,
             dtype=np.float64,
-            filters=_FILTERS_COORD,  # ByteShuffle → Zstd (float64 compatible)
+            filters=coord_filters(cfg.domain_min_x, cfg.domain_max_x, offset_x),
         ),
         tiledb.Dim(
             name="Y",
             domain=(cfg.domain_min_y, cfg.domain_max_y),
             tile=cfg.tile_extent_y,
             dtype=np.float64,
-            filters=_FILTERS_COORD,  # ByteShuffle → Zstd
+            filters=coord_filters(cfg.domain_min_y, cfg.domain_max_y, offset_y),
         ),
         tiledb.Dim(
             name="Year",
@@ -300,3 +325,35 @@ def create_schema(cfg: TileDBSchemaConfig) -> tiledb.ArraySchema:
         cell_order=cfg.cell_order,
         capacity=cfg.capacity,
     )
+
+
+def scale_grids(schema: tiledb.ArraySchema) -> dict[str, tuple[float, float]]:
+    """``{field: (step, offset)}`` of the dimensions and attributes stored as scaled integers."""
+    grids = {}
+    fields = [schema.domain.dim(i) for i in range(schema.domain.ndim)]
+    fields += [schema.attr(i) for i in range(schema.nattr)]
+    for field in fields:
+        for f in field.filters:
+            if isinstance(f, tiledb.FloatScaleFilter):
+                grids[field.name] = (float(f.factor), float(f.offset))
+    return grids
+
+
+def check_on_grid(name: str, values: np.ndarray, step: float, offset: float) -> None:
+    """Raise if *values* are not whole numbers of *step* from *offset*.
+
+    A scaled field rounds every value to its grid: a coordinate off it would be
+    stored moved by up to half a step, silently. A deviation up to a thousandth
+    of a step is float noise in ``n * step + offset`` and passes.
+    """
+    values = np.asarray(values, dtype=np.float64)
+    if values.size == 0:
+        return
+    deviation = np.abs(np.round((values - offset) / step) * step + offset - values)
+    worst = float(deviation.max())
+    if worst > step * 1e-3:
+        raise ValueError(
+            f"{name}: {int((deviation > step * 1e-3).sum())} values are not whole steps of {step} "
+            f"from {offset} (up to {worst:.3g} off); the array would round them: store them in an "
+            "array with a matching scale (the LAS file's scale and offset)"
+        )

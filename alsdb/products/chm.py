@@ -133,7 +133,7 @@ def compute_chm(
     fill_max_cells: int = 4,
     parallel: str = "threads",
     tile_indices=None,
-    coordination: str = "local",
+    part: tuple[int, int] | None = None,
 ) -> None:
     """Compute a canopy height model and write it to Zarr.
 
@@ -146,11 +146,14 @@ def compute_chm(
     nearest ground return (flagged ``terrain_extrapolated``);
     ``ground_extrapolation=False`` leaves it missing.
 
-    ``coordination`` lets many jobs fill one store (e.g. Slurm array jobs):
-    ``"register"`` records the run once (no tiles), ``"worker"`` computes only
-    ``tile_indices`` (indices of the tiles of the full grid) of a registered
-    run, and ``"finish"`` marks it complete; every call needs the same
-    ``bbox`` and settings. ``"local"`` (default) does all three in one call.
+    ``part=(i, n)`` computes the i-th of n shares of the tiles, so n jobs
+    (e.g. a Slurm array) fill one store side by side: each registers the
+    run, writes its tiles, and the one that finds every tile of the year
+    written marks the run complete. Rerunning any call (or all of them)
+    redoes only what is missing. ``tile_indices`` restricts a call to those
+    tiles of the grid. Only tiles that hold points of ``year`` (from the
+    ingestion manifest) are computed; ``bbox`` defaults to the store's grid,
+    or to the extent of all points for a new store.
 
     ``parallel="processes"`` runs the tiles of ``n_workers > 1`` in worker
     processes instead of threads: faster on many cores (threads level off at
@@ -187,7 +190,7 @@ def compute_dtm(
     ground_classes: tuple[int, ...] = GROUND_CLASSES,
     parallel: str = "threads",
     tile_indices=None,
-    coordination: str = "local",
+    part: tuple[int, int] | None = None,
 ) -> None:
     """Compute a digital terrain model and write it to Zarr.
 
@@ -195,11 +198,14 @@ def compute_dtm(
     ``ground_extrapolation=False`` leaves it missing, and
     ``max_ground_distance`` limits support.
 
-    ``coordination`` lets many jobs fill one store (e.g. Slurm array jobs):
-    ``"register"`` records the run once (no tiles), ``"worker"`` computes only
-    ``tile_indices`` (indices of the tiles of the full grid) of a registered
-    run, and ``"finish"`` marks it complete; every call needs the same
-    ``bbox`` and settings. ``"local"`` (default) does all three in one call.
+    ``part=(i, n)`` computes the i-th of n shares of the tiles, so n jobs
+    (e.g. a Slurm array) fill one store side by side: each registers the
+    run, writes its tiles, and the one that finds every tile of the year
+    written marks the run complete. Rerunning any call (or all of them)
+    redoes only what is missing. ``tile_indices`` restricts a call to those
+    tiles of the grid. Only tiles that hold points of ``year`` (from the
+    ingestion manifest) are computed; ``bbox`` defaults to the store's grid,
+    or to the extent of all points for a new store.
 
     ``parallel="processes"`` runs the tiles of ``n_workers > 1`` in worker
     processes instead of threads: faster on many cores (threads level off at
@@ -233,17 +239,20 @@ def compute_dsm(
     source_version: str | None = None,
     parallel: str = "threads",
     tile_indices=None,
-    coordination: str = "local",
+    part: tuple[int, int] | None = None,
 ) -> None:
     """Compute a digital surface model and write it to Zarr.
 
     ``exclude_classes`` are left out of the surface.
 
-    ``coordination`` lets many jobs fill one store (e.g. Slurm array jobs):
-    ``"register"`` records the run once (no tiles), ``"worker"`` computes only
-    ``tile_indices`` (indices of the tiles of the full grid) of a registered
-    run, and ``"finish"`` marks it complete; every call needs the same
-    ``bbox`` and settings. ``"local"`` (default) does all three in one call.
+    ``part=(i, n)`` computes the i-th of n shares of the tiles, so n jobs
+    (e.g. a Slurm array) fill one store side by side: each registers the
+    run, writes its tiles, and the one that finds every tile of the year
+    written marks the run complete. Rerunning any call (or all of them)
+    redoes only what is missing. ``tile_indices`` restricts a call to those
+    tiles of the grid. Only tiles that hold points of ``year`` (from the
+    ingestion manifest) are computed; ``bbox`` defaults to the store's grid,
+    or to the extent of all points for a new store.
 
     ``parallel="processes"`` runs the tiles of ``n_workers > 1`` in worker
     processes instead of threads: faster on many cores (threads level off at
@@ -301,18 +310,21 @@ def compute_all(
     fill_max_cells: int = 4,
     parallel: str = "threads",
     tile_indices=None,
-    coordination: str = "local",
+    part: tuple[int, int] | None = None,
 ) -> None:
     """Compute DTM, DSM and CHM on one grid and write them to Zarr.
 
     Accepts the options of :func:`compute_chm`, :func:`compute_dtm` and
     :func:`compute_dsm`.
 
-    ``coordination`` lets many jobs fill one store (e.g. Slurm array jobs):
-    ``"register"`` records the run once (no tiles), ``"worker"`` computes only
-    ``tile_indices`` (indices of the tiles of the full grid) of a registered
-    run, and ``"finish"`` marks it complete; every call needs the same
-    ``bbox`` and settings. ``"local"`` (default) does all three in one call.
+    ``part=(i, n)`` computes the i-th of n shares of the tiles, so n jobs
+    (e.g. a Slurm array) fill one store side by side: each registers the
+    run, writes its tiles, and the one that finds every tile of the year
+    written marks the run complete. Rerunning any call (or all of them)
+    redoes only what is missing. ``tile_indices`` restricts a call to those
+    tiles of the grid. Only tiles that hold points of ``year`` (from the
+    ingestion manifest) are computed; ``bbox`` defaults to the store's grid,
+    or to the extent of all points for a new store.
 
     ``parallel="processes"`` runs the tiles of ``n_workers > 1`` in worker
     processes instead of threads: faster on many cores (threads level off at

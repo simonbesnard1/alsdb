@@ -59,7 +59,32 @@ Each ingested LAZ file writes its points into a single shared **TileDB sparse ar
      - int16
      - Survey acquisition year
 
-All 18 standard LAS point attributes (``Z``, ``Intensity``, ``ReturnNumber``, ``Classification``, ``R``, ``G``, ``B``, …) are stored as TileDB attributes with ZSTD-9 compression. ``X`` and ``Y`` use ByteShuffle + ZSTD. ``Year`` uses DoubleDelta + ZSTD.
+By default all 18 standard LAS point attributes (``Z``, ``Intensity``, ``ReturnNumber``, ``Classification``, ``R``, ``G``, ``B``, …) are stored as TileDB attributes with ZSTD-9 compression. ``X`` and ``Y`` use ByteShuffle + ZSTD. ``Year`` uses DoubleDelta + ZSTD.
+
+Smaller arrays, at the same read speed (:class:`~alsdb.utils.schema.TileDBSchemaConfig`):
+
+.. code-block:: python
+
+    from alsdb import ALSDatabase
+    from alsdb.utils.schema import TileDBSchemaConfig
+
+    cfg = TileDBSchemaConfig(
+        # UTM zones of peninsular Spain: 1,200 km x 1,200 km fit 32-bit millimetre steps
+        domain_min_x=0, domain_max_x=1_200_000, domain_min_y=3_800_000, domain_max_y=5_000_000,
+        attributes=("Z", "Intensity", "ReturnNumber", "NumberOfReturns", "Classification",
+                    "ScanAngleRank", "Withheld", "Overlap"),  # the others read back as zeros
+        z_scale=0.001,   # Z as exact integer millimetres
+        xy_scale=0.001,  # X/Y too, from xy_offset (default: the domain's lower corner)
+    )
+    db = ALSDatabase(storage_type="local", uri="pnoa_array", schema_cfg=cfg)
+
+LAS coordinates are integers times the file's scale (0.01 or 0.001 m), so they
+are stored exactly; a write refuses points off the grid rather than rounding
+them, and the domain must fit 32-bit steps of ``xy_scale``. On four 2014
+tiles of the Brazil sample's survey (Acre, 305 million points, 70 points/m²) the array takes 17.1 bytes per point with
+all fields, 7.3 with the products' fields and ``z_scale``, and 4.9 with
+``xy_scale`` too (the LAZ files: 4.7); on 3rd-coverage PNOA tiles, 10.3-13.0
+and 6.8-7.5. Scales cannot be changed on an existing array.
 
 **Why TileDB?**
 

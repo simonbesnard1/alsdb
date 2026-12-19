@@ -24,6 +24,10 @@ from alsdb.products._tiling import (
     check_year_exists,
     query_to_array,
     run_tiled,
+    split_part,
+    tile_points,
+    workers_for_memory,
+    year_tiles,
 )
 
 CHM_VARIABLES = (
@@ -220,25 +224,38 @@ def compute_products(provider, store, products, options):
         return
     if not check_year_exists(year, provider):
         return
-    grid = GridSpec.from_bbox(bbox if bbox is not None else array_data_bbox(provider), resolution)
+    # The grid of an existing store is kept (bbox may be omitted); a new
+    # store takes the extent of all points in the array, every year.
+    if bbox is None:
+        bbox = store.grid_bbox(resolution) or array_data_bbox(provider)
+    grid = GridSpec.from_bbox(bbox, resolution)
     bbox = grid.bbox
     buffer = options.get("tile_buffer", 50.0) if ("dtm" in products or "chm" in products) else 0.0
     halo = (
         (config.fill_max_cells + 1) * resolution if config.pit_fill and "chm" in products else 0.0
     )
-    coordination = options.get("coordination", "local")
-    if coordination not in ("local", "register", "worker", "finish"):
-        raise ValueError("coordination must be 'local', 'register', 'worker' or 'finish'")
-    tile_indices = options.get("tile_indices")
-    if tile_indices is not None:
-        if coordination not in ("local", "worker"):
-            raise ValueError("tile_indices go with coordination='local' or 'worker'")
-        tile_indices = sorted({int(i) for i in tile_indices})
-        tiles = [grid.tile(i, tile_size, buffer + halo) for i in tile_indices]
-    elif coordination == "worker":
-        raise ValueError("coordination='worker' needs tile_indices")
-    else:
-        tiles = list(grid.tiles(tile_size, buffer + halo)) if coordination == "local" else []
+    part = options.get("part")
+    overwrite = options.get("overwrite", False)
+    if part is not None and overwrite:
+        raise ValueError(
+            "overwrite=True clears the year, which jobs running side by side cannot share: "
+            "call once with overwrite=True and tile_indices=[] first, then the parts"
+        )
+    # The tiles of this year: those holding points (from the manifest), else all.
+    rows, cols = grid.tile_layout(tile_size)
+    # One read (an open of the array): on S3 each open reads all fragment metadata.
+    manifest = provider.load_manifest() if hasattr(provider, "load_manifest") else {}
+    year_set = year_tiles(manifest, grid, tile_size, year)
+    if year_set is None:
+        year_set = list(range(rows * cols))
+    mine = year_set
+    if options.get("tile_indices") is not None:
+        wanted = {int(i) for i in options["tile_indices"]}
+        if any(not 0 <= i < rows * cols for i in wanted):
+            raise IndexError(f"tile_indices outside the {rows} x {cols} tiles of this grid")
+        mine = sorted(wanted)
+    if part is not None:
+        mine = split_part(mine, cols, part)
     quality = options.get("quality", True)
     clean_ground = options.get("ground_outlier_removal", True)
     exclude = options.get("dsm_exclude_classes", options.get("exclude_classes", (7, 18)))
@@ -276,97 +293,67 @@ def compute_products(provider, store, products, options):
             **({"quality_layers": 2} if product == "chm" and quality else {}),
             backend=backend if product == "chm" else {},
         )
-    reregister = set()
-    if coordination in ("worker", "finish"):
-        _coordinated(store, products, resolution, year, configurations, coordination)
-        if coordination == "finish":
-            names = [
-                n for p in products for n in (CHM_VARIABLES if p == "chm" and quality else (p,))
-            ]
-            store.record_data_years([(_res_key(resolution), n, int(year)) for n in names])
-            for product in products:
-                store.finish_run(product, resolution, year)
-            return
-        needed = list(products)
-    else:
-        needed = []
-        for p in products:
-            try:
-                complete = store.check_run(
-                    p,
-                    resolution,
-                    year,
-                    configurations[p],
-                    overwrite=options.get("overwrite", False),
-                )
-            except ValueError:
-                # Registering again after the input or settings changed: a run
-                # that never finished (e.g. registered while the array was
-                # still being ingested) is replaced; a completed one is kept
-                # unless overwrite=True.
-                if (
-                    coordination != "register"
-                    or _run_status(store, p, resolution, year) == "complete"
-                ):
-                    raise
-                reregister.add(p)
-                complete = False
-            if not complete:
-                needed.append(p)
+    needed = [
+        p
+        for p in products
+        if not store.check_run(p, resolution, year, configurations[p], overwrite=overwrite)
+    ]
     if not needed:
         return
     crs = array_crs(provider)
-    # check_run already refused a mismatched configuration (without
-    # overwrite), so a surviving non-complete record here is an interrupted
-    # or failed attempt of this exact run: resume it instead of redoing tiles.
-    resume = not options.get("overwrite", False)
+    # Several calls may run at once (parts on a cluster): what they write to
+    # the store's metadata is the same whichever comes first, and nothing is
+    # deleted (begin_run with shared=True).
+    shared = part is not None
     skip = None
     written = []
     for product in needed:
         names = CHM_VARIABLES if product == "chm" and quality else (product,)
         written.extend(names)
-        if coordination == "worker":  # registered: only skip what this run already wrote
-            done = store.completed_tiles(product, resolution, year)
-            skip = done if skip is None else skip & done
-            continue
         for name in names:
             store.ensure_group(name, resolution, bbox, crs, tile_size)
         if product == "chm" and quality:
             from alsdb.storage.zarr_store import _res_str
 
-            store._root[_res_str(resolution)]["chm_quality"].attrs["flag_masks"] = QUALITY_FLAGS
-        # Clear old diagnostics even when quality has been disabled for this run.
+            attrs = store._root[_res_str(resolution)]["chm_quality"].attrs
+            if attrs.get("flag_masks") != QUALITY_FLAGS:
+                attrs["flag_masks"] = QUALITY_FLAGS
         resumed = store.begin_run(
             product,
             resolution,
             year,
             configurations[product],
             CHM_VARIABLES if product == "chm" else names,
-            resume=resume and product not in reregister,
+            resume=not overwrite,
+            shared=shared,
         )
         # A tile is skippable only if every product being computed finished it.
         done = store.completed_tiles(product, resolution, year) if resumed else set()
         skip = done if skip is None else skip & done
-    if coordination == "worker":
-        # Chunks and tile markers only: shapes, time axis and attributes were
-        # set by the registering call and stay untouched, so jobs on other
-        # nodes can write side by side.
-        store._in_worker = True
-    else:
-        # Size the arrays for this year now, so tile workers only write chunks.
-        store.prepare_tile_writes(written, resolution, year)
-        if coordination == "register":  # data_years are set by coordination="finish"
-            return
+    # Size the arrays for this year now, so tile workers only write chunks;
+    # all years of the input at once, so parts of other years agree.
+    store.prepare_tile_writes(written, resolution, year, years=_input_years(manifest))
+    tiles = [grid.tile(i, tile_size, buffer + halo) for i in mine]
+    n_workers = options.get("n_workers", 1)
+    parallel = options.get("parallel", "threads")
+    left = [t for i, t in zip(mine, tiles, strict=True) if i not in (skip or ())]
+    if n_workers > 1 and manifest and left:
+        # As many workers as the largest tile's points allow in this memory.
+        points = tile_points(manifest, [query for query, _ in left], year).max()
+        n_workers = workers_for_memory(
+            n_workers, points, fragments=len(manifest), processes=parallel == "processes"
+        )
+    store._in_worker = shared  # parts leave data_years to the one that closes the run
     try:
         run_tiled(
             _worker,
             provider,
             tiles,
             store,
-            options.get("n_workers", 1),
-            indices=tile_indices,
+            n_workers,
+            indices=mine,
             skip=skip or frozenset(),
-            parallel=options.get("parallel", "threads"),
+            parallel=parallel,
             resolution=resolution,
             year=year,
             products=needed,
@@ -380,50 +367,47 @@ def compute_products(provider, store, products, options):
         if input_revision(provider, year) != revision:
             raise RuntimeError("Input fragments changed during processing; rerun on stable input")
     except Exception:
-        if coordination == "local":  # a failed worker job leaves the shared run running
+        if not shared:  # a failed part leaves the shared run to the others
             for product in needed:
                 store.finish_run(product, resolution, year, failed=True)
         raise
-    if coordination == "local":
-        for product in needed:
-            store.finish_run(product, resolution, year)
+    finally:
+        store._in_worker = False
+    _close_if_complete(store, needed, written if shared else (), resolution, year, set(year_set))
 
 
-def _run_status(store, product, resolution, year):
-    """Status of the recorded run of *product* / *year*, or None."""
-    try:
-        records = store._root[_res_key(resolution)][product].attrs.get("processing_runs", {})
-    except KeyError:
-        return None
-    return (records.get(str(year)) or {}).get("status")
+def _close_if_complete(store, products, names, resolution, year, tiles):
+    """Mark the runs complete once every tile of the year is written, by whichever call sees it.
+
+    Closing twice writes the same records, so parts finishing together are
+    harmless. *names* get the year in their data_years: parts write chunks
+    only, while a single call records it as tiles with data are written.
+    """
+    missing = set()
+    for product in products:
+        missing |= tiles - store.completed_tiles(product, resolution, year)
+    if missing:
+        logger.info(
+            "%d of %d tiles of %d written; the run closes when the remaining %d are",
+            len(tiles) - len(missing),
+            len(tiles),
+            year,
+            len(missing),
+        )
+        return
+    if names:
+        store.record_data_years([(_res_key(resolution), n, int(year)) for n in names])
+    for product in products:
+        store.finish_run(product, resolution, year)
+    logger.info("%s %d: all %d tiles written, run complete", "/".join(products), year, len(tiles))
+
+
+def _input_years(manifest):
+    """Survey years of an ingestion manifest (empty without one)."""
+    return sorted({int(e["year"]) for e in manifest.values() if e.get("year") is not None})
 
 
 def _res_key(resolution):
     from alsdb.storage.zarr_store import _res_str
 
     return _res_str(resolution)
-
-
-def _coordinated(store, products, resolution, year, configurations, coordination):
-    """Check that a registered run with these settings exists."""
-    import hashlib
-    import json
-
-    for product in products:
-        configuration = json.loads(
-            json.dumps(configurations[product], sort_keys=True, allow_nan=False)
-        )
-        fingerprint = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
-        try:
-            record = (
-                store._root[_res_key(resolution)][product]
-                .attrs.get("processing_runs", {})
-                .get(str(year))
-            )
-        except KeyError:
-            record = None
-        if not record or record.get("fingerprint") != fingerprint:
-            raise RuntimeError(
-                f"{product} {year}: no registered run with these settings; call with "
-                "coordination='register' first (same bbox and settings)"
-            )

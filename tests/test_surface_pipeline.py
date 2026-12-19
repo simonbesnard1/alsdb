@@ -196,7 +196,7 @@ def test_changed_configuration_requires_explicit_overwrite(provider, store):
     with pytest.raises(ValueError, match="different processing"):
         compute_chm(provider, store, max_height=50, **opts)
     compute_chm(provider, store, max_height=50, overwrite=True, **opts)
-    run = store._root["10m"]["chm"].attrs["processing_runs"]["2021"]
+    run = store.run_record("chm", 10.0, 2021)
     assert run["status"] == "complete"
     assert run["configuration"]["settings"]["max_height"] == 50
 
@@ -224,10 +224,10 @@ def test_failed_run_restarts_and_finishes(provider, store, monkeypatch):
     monkeypatch.setattr(_products, "_worker", fail)
     with pytest.raises(RuntimeError, match="injected"):
         compute_chm(provider, store, **opts)
-    assert store._root["10m"]["chm"].attrs["processing_runs"]["2021"]["status"] == "failed"
+    assert store.run_record("chm", 10.0, 2021)["status"] == "failed"
     monkeypatch.setattr(_products, "_worker", original)
     compute_chm(provider, store, **opts)
-    assert store._root["10m"]["chm"].attrs["processing_runs"]["2021"]["status"] == "complete"
+    assert store.run_record("chm", 10.0, 2021)["status"] == "complete"
 
 
 def test_store_rejects_different_origin(store):

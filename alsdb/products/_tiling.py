@@ -101,7 +101,10 @@ def _query_to_array(provider, bbox, year, attributes):
         y0 = year if year is not None else int(yr_dim.domain[0])
         y1 = (year + 1) if year is not None else int(yr_dim.domain[1]) + 1
         if bbox is not None:
-            min_x, min_y, max_x, max_y = bbox
+            # Floats: tiledb-py reads a float slice as closed [min, max] but an
+            # integer one as half-open, so (0, 0, 600, 600) lost the points of
+            # the last metre in X and Y (0.36% of a 600 m tile).
+            min_x, min_y, max_x, max_y = (float(v) for v in bbox)
             data = arr.query(attrs=query_attrs)[min_x:max_x, min_y:max_y, y0:y1]
         else:
             data = arr.query(attrs=query_attrs)[:, :, y0:y1]
@@ -163,6 +166,56 @@ def array_data_bbox(provider) -> tuple[float, float, float, float]:
         float(ned[0][1]),
         float(ned[1][1]),
     )
+
+
+def year_tiles(manifest, grid, tile_size, year) -> list[int] | None:
+    """Return the indices (:meth:`GridSpec.tiles` order) of the tiles holding points of *year*.
+
+    From the file extents of an alsdb array's ingestion *manifest*
+    (:meth:`ALSDatabase.load_manifest`), so the many empty tiles of a large
+    grid are never queried. None without a manifest (or without entries for
+    *year*): then every tile of the grid counts. Upper edges are exclusive:
+    a file ending on a tile boundary does not claim the next tile.
+    """
+    if not manifest:
+        return None
+    boxes = np.asarray(
+        [
+            e["bbox"]
+            for e in manifest.values()
+            if e.get("status") == "ok"
+            and e.get("year") == int(year)
+            and e.get("n_points", 1) > 0
+            and e.get("bbox")
+        ],
+        dtype=float,
+    ).reshape(-1, 4)
+    if not len(boxes):
+        return None
+    rows, cols = grid.tile_layout(tile_size)
+    c0 = np.maximum(0, np.floor((boxes[:, 0] - grid.x0) / tile_size)).astype(int)
+    c1 = np.minimum(cols - 1, np.ceil((boxes[:, 2] - grid.x0) / tile_size).astype(int) - 1)
+    r0 = np.maximum(0, np.floor((grid.y1 - boxes[:, 3]) / tile_size)).astype(int)
+    r1 = np.minimum(rows - 1, np.ceil((grid.y1 - boxes[:, 1]) / tile_size).astype(int) - 1)
+    tiles = set()
+    for a, b, c, d in zip(r0, np.maximum(r0, r1), c0, np.maximum(c0, c1), strict=True):
+        if a < rows and c < cols:
+            tiles.update(r * cols + k for r in range(a, b + 1) for k in range(c, d + 1))
+    return sorted(tiles)
+
+
+def split_part(tiles, cols, part, block=20) -> list[int]:
+    """Return the tiles of *part* ``(i, n)``: the i-th of n near-equal shares of *tiles*.
+
+    Tiles are ordered by blocks of ``block`` x ``block`` tiles (10 km at
+    500 m), so each share is a compact area and its jobs read few files
+    twice. The same tiles, *cols* and *n* always give the same shares.
+    """
+    i, n = (int(v) for v in part)
+    if n < 1 or not 0 <= i < n:
+        raise ValueError(f"part must be (i, n) with 0 <= i < n, not {part!r}")
+    order = sorted(tiles, key=lambda t: ((t // cols) // block, (t % cols) // block, t))
+    return order[i * len(order) // n : (i + 1) * len(order) // n]
 
 
 def _require_year(year) -> None:
@@ -294,6 +347,110 @@ def _filter_ground_outliers(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+# Peak memory of one tile (DTM + DSM + spike-free CHM, one process), measured
+# on 3rd-coverage PNOA tiles (2026-12-19): 1.3 GB at 1.2 M points, 1.6-1.7 GB
+# at 3 M, 2.3 GB at 12.6 M (Cataluña, 50 points/m2): about 1.5 GB plus 65 B
+# per point; 100 B leaves a margin. A worker process also holds its own open
+# of the array: ~12 KB per fragment (0.7 GB for 55,000 fragments, 3.4 GB for
+# 372,000). 20 workers on the densest H31 tiles (~18 M points with buffer)
+# then need ~80 GB, and ran out of 64 GB.
+TILE_BASE_BYTES = 1.5e9
+TILE_BYTES_PER_POINT = 100
+OPEN_BYTES_PER_FRAGMENT = 12e3
+
+
+def tile_points(manifest, tile_boxes, year) -> np.ndarray:
+    """Estimated points in each of *tile_boxes* (query bboxes), from a manifest's file extents.
+
+    Each file's points are taken as spread evenly over its extent; files
+    that overlap (border tiles delivered twice) both count, as both are stored.
+    """
+    files = [
+        (e["bbox"], e["n_points"])
+        for e in (manifest or {}).values()
+        if e.get("status") == "ok"
+        and e.get("year") == int(year)
+        and e.get("n_points")
+        and e.get("bbox")
+    ]
+    out = np.zeros(len(tile_boxes))
+    if not files:
+        return out
+    boxes = np.asarray([b for b, _ in files], dtype=float)
+    area = np.maximum((boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]), 1.0)
+    density = np.asarray([n for _, n in files], dtype=float) / area
+    tiles = np.asarray(tile_boxes, dtype=float).reshape(-1, 4)
+    if len(tiles):  # only the files near these tiles (a zone holds ~10^5)
+        near = ((boxes[:, 2] >= tiles[:, 0].min()) & (boxes[:, 0] <= tiles[:, 2].max())
+                & (boxes[:, 3] >= tiles[:, 1].min()) & (boxes[:, 1] <= tiles[:, 3].max()))  # fmt: skip
+        boxes, density = boxes[near], density[near]
+    for k, (x0, y0, x1, y1) in enumerate(tile_boxes):
+        w = np.clip(np.minimum(boxes[:, 2], x1) - np.maximum(boxes[:, 0], x0), 0, None)
+        h = np.clip(np.minimum(boxes[:, 3], y1) - np.maximum(boxes[:, 1], y0), 0, None)
+        out[k] = float((density * w * h).sum())
+    return out
+
+
+def memory_budget() -> float:
+    """Bytes the tiles of this process may still use.
+
+    The smallest of the node's available memory and, under a memory-limited
+    cgroup (a Slurm job), the limit less this process's resident memory.
+    """
+    import os
+
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    meminfo = read("/proc/meminfo") or ""
+    available = [int(line.split()[1]) * 1024 for line in meminfo.splitlines()
+                 if line.startswith("MemAvailable:")]  # fmt: skip
+    budget = float(available[0]) if available else float("inf")
+    limits = []
+    for line in (read("/proc/self/cgroup") or "").splitlines():
+        _, controllers, path = line.split(":", 2)
+        if controllers == "":  # cgroup v2: the job's limit sits on a parent of the task
+            parts = path.strip("/").split("/") if path.strip("/") else []
+            for i in range(len(parts), -1, -1):
+                value = read("/sys/fs/cgroup/" + "/".join(parts[:i]) + "/memory.max")
+                if value and value.isdigit():
+                    limits.append(int(value))
+        elif "memory" in controllers.split(","):  # cgroup v1
+            value = read(f"/sys/fs/cgroup/memory{path}/memory.limit_in_bytes")
+            if value and value.isdigit() and int(value) < 2**60:
+                limits.append(int(value))
+    if limits:
+        statm = (read("/proc/self/statm") or "0 0").split()
+        resident = int(statm[1]) * os.sysconf("SC_PAGE_SIZE")
+        budget = min(budget, min(limits) - resident)
+    return max(budget, 0.0)
+
+
+def workers_for_memory(n_workers, points, fragments=0, processes=True, budget=None) -> int:
+    """Return how many of *n_workers* fit in memory with tiles of up to *points* points.
+
+    Each worker needs :data:`TILE_BASE_BYTES` plus :data:`TILE_BYTES_PER_POINT`
+    per point and, as a process, its own array open (*fragments* times
+    :data:`OPEN_BYTES_PER_FRAGMENT`); 90% of :func:`memory_budget` is used.
+    """
+    budget = memory_budget() if budget is None else budget
+    need = TILE_BASE_BYTES + TILE_BYTES_PER_POINT * float(points)
+    if processes:
+        need += OPEN_BYTES_PER_FRAGMENT * fragments
+    fit = max(1, int(0.9 * budget // need))
+    if fit < n_workers:
+        logger.info(
+            "run_tiled: %d workers instead of %d: tiles of up to %.1f M points need "
+            "~%.1f GB each, %.1f GB available",
+            fit, n_workers, points / 1e6, need / 1e9, budget / 1e9,
+        )  # fmt: skip
+    return min(n_workers, fit)
+
+
 _TILE_WORKER: dict = {}  # per-process state of run_tiled worker processes
 
 
@@ -335,74 +492,24 @@ def _run_tile(item):
     return w["store"].take_pending_years()
 
 
-def _map_in_processes(items, n_workers, initargs):
+def _map_in_processes(items, n_workers, worker_args):
     """Yield ``_run_tile(item)`` from spawned worker processes as tiles finish.
 
     Workers start with ``spawn`` (a forked child would inherit TileDB's
-    threads in whatever state they were); at most two tiles per worker are
-    in flight.
+    threads in whatever state they were). The tiles of a worker that dies
+    (out of memory) are retried with half the workers
+    (:class:`~alsdb.utils.parallel.RetryingProcessPool`).
     """
-    import multiprocessing
-    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+    from alsdb.utils.parallel import RetryingProcessPool
 
-    items = iter(items)
-    sentinel = object()
-    context = multiprocessing.get_context("spawn")
-    pool = ProcessPoolExecutor(
-        n_workers, mp_context=context, initializer=_init_tile_worker, initargs=initargs
-    )
-    try:
-        pending = set()
-        for item in items:
-            pending.add(pool.submit(_run_tile, item))
-            if len(pending) >= 2 * n_workers:
-                break
-        while pending:
-            done, pending = wait(pending, return_when=FIRST_COMPLETED)
-            for future in done:
-                result = future.result()  # re-raise worker exceptions
-                item = next(items, sentinel)
-                if item is not sentinel:
-                    pending.add(pool.submit(_run_tile, item))
-                yield result
-    finally:
-        _shutdown_pool(pool)
-
-
-def _shutdown_pool(pool, grace=60.0):
-    """Shut a process pool down without waiting forever for its workers to exit.
-
-    Runs on the way out only: after the last tile, or after a worker's error
-    has been raised. ``with ProcessPoolExecutor()`` joins every worker without
-    a limit, so one worker still waiting on S3 kept a job alive whose 784
-    tiles were all written (2.5 h, until Slurm cancelled it), and a job whose
-    worker had already failed. Every tile is written before its result is
-    returned, so workers still alive after *grace* seconds are terminated. Exits
-    are watched on the process sentinels and only signals are sent: the
-    pool's own management thread reaps the processes, and joining them here
-    as well races with it.
-    """
-    import time
-    from multiprocessing.connection import wait as ready
-
-    processes = list((getattr(pool, "_processes", None) or {}).values())  # private, stable
-    pool.shutdown(wait=False, cancel_futures=True)
-
-    def wait_exits(waiting, timeout):
-        deadline = time.monotonic() + timeout
-        while waiting and (left := deadline - time.monotonic()) > 0:
-            for sentinel in ready(list(waiting), left):
-                waiting.pop(sentinel)
-        return waiting
-
-    alive = wait_exits({p.sentinel: p for p in processes}, grace)
-    if alive:
-        logger.warning("run_tiled: %d worker processes did not exit in %.0f s; terminating them",
-                       len(alive), grace)  # fmt: skip
-        for process in alive.values():
-            process.terminate()
-        for process in wait_exits(alive, 5).values():
-            process.kill()
+    with RetryingProcessPool(
+        n_workers,
+        initializer=_init_tile_worker,
+        initargs_for=lambda n: (*worker_args, max(1, _available_cpus() // n)),
+        describe=lambda item: f"tile {item[0]}",
+    ) as pool:
+        for _, future in pool.map_unordered(_run_tile, items):
+            yield future.result()  # re-raise worker exceptions
 
 
 def run_tiled(
@@ -436,7 +543,10 @@ def run_tiled(
     :meth:`~alsdb.storage.ALSZarrStore.prepare_tile_writes`, and, in scripts,
     an ``if __name__ == "__main__":`` guard (processes start with ``spawn``).
     Each process holds its own tile in memory. Arguments that cannot be
-    pickled (e.g. a lambda model) fall back to threads, with a warning.
+    pickled (e.g. a lambda model) fall back to threads, with a warning. If a
+    worker process dies (out of memory), its tiles and the others in flight
+    are retried with half the workers, down to one (callers size
+    *n_workers* beforehand with :func:`workers_for_memory`).
     """
     if parallel not in ("threads", "processes"):
         raise ValueError("parallel must be 'threads' or 'processes'")
@@ -471,11 +581,10 @@ def run_tiled(
                 type(exc).__name__,
             )
         else:
-            threads = max(1, _available_cpus() // n_workers)
             written = set()
             try:
                 for years in _map_in_processes(
-                    todo, n_workers, (worker_fn, provider, store, kwargs, threads)
+                    todo, n_workers, (worker_fn, provider, store, kwargs)
                 ):
                     written |= years
                     _note_progress()

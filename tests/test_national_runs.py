@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: EUPL-1.2
-"""Trimmed schemas, integer Z, tile-by-index and coordinated (multi-job) product runs."""
+"""Trimmed schemas, integer Z, tile-by-index and product runs split into parts (multi-job)."""
 
 import json
 from pathlib import Path
@@ -85,46 +85,92 @@ def test_tile_by_index_matches_the_tile_listing():
         grid.tile(20, 250.0)
 
 
-def test_coordinated_jobs_fill_one_store_like_a_single_run(provider, tmp_path):
+def _open(tmp_path, name="shared.zarr"):
+    return ALSZarrStore(str(tmp_path / name))  # a fresh handle, as on another node
+
+
+def test_parts_fill_one_store_like_a_single_run_and_the_last_closes_it(provider, tmp_path):
     common = {"resolution": 1.0, "bbox": BBOX, "year": YEAR, "tile_size": 250.0}
-    single = ALSZarrStore(str(tmp_path / "single.zarr"))
+    single = _open(tmp_path, "single.zarr")
     compute_dtm(provider, single, **common)
-    shared = ALSZarrStore(str(tmp_path / "shared.zarr"))
-    with pytest.raises(RuntimeError, match="no registered run"):
-        compute_dtm(provider, shared, **common, coordination="worker", tile_indices=[0])
-    compute_dtm(provider, shared, **common, coordination="register")
-    # two "jobs" on separate store handles, as on two nodes; one tile done twice
-    for indices in ([0, 1, 2, 3, 4, 5, 6, 7], [7, 8, 9, 10, 11, 12, 13, 14, 15]):
-        job = ALSZarrStore(str(tmp_path / "shared.zarr"))
-        compute_dtm(provider, job, **common, coordination="worker", tile_indices=indices)
-    record = shared._root["1m"]["dtm"].attrs["processing_runs"][str(YEAR)]
-    assert record["status"] == "running"  # workers never finish the run
-    compute_dtm(
-        provider, ALSZarrStore(str(tmp_path / "shared.zarr")), **common, coordination="finish"
-    )
-    final = ALSZarrStore(str(tmp_path / "shared.zarr"))
-    assert final._root["1m"]["dtm"].attrs["processing_runs"][str(YEAR)]["status"] == "complete"
+    for i in (2, 0):  # out of order, as Slurm starts them
+        compute_dtm(provider, _open(tmp_path), **common, part=(i, 3))
+    store = _open(tmp_path)
+    assert store.run_record("dtm", 1.0, YEAR)["status"] == "running"
+    assert YEAR not in store._root["1m"]["dtm"].attrs["data_years"]
+    compute_dtm(provider, _open(tmp_path), **{**common, "bbox": None}, part=(1, 3))  # store grid
+    final = _open(tmp_path)
+    assert final.run_record("dtm", 1.0, YEAR)["status"] == "complete"
     assert YEAR in final._root["1m"]["dtm"].attrs["data_years"]
     a = single.to_dataset(1.0)["dtm"].values
-    b = final.to_dataset(1.0)["dtm"].values
-    assert np.isfinite(a).any() and np.array_equal(a, b, equal_nan=True)
+    assert np.isfinite(a).any()
+    assert np.array_equal(a, final.to_dataset(1.0)["dtm"].values, equal_nan=True)
     assert final.completed_tiles("dtm", 1.0, YEAR) == set(range(16))
-    # a rerun of a finished job resumes: nothing is recomputed, nothing is cleared
-    compute_dtm(
-        provider, ALSZarrStore(str(tmp_path / "shared.zarr")), **common, coordination="register"
-    )
-    assert np.array_equal(ALSZarrStore(str(tmp_path / "shared.zarr")).to_dataset(1.0)["dtm"].values, a,
-                          equal_nan=True)  # fmt: skip
+    compute_dtm(provider, _open(tmp_path), **common, part=(0, 3))  # rerun: nothing to do
+    assert np.array_equal(a, _open(tmp_path).to_dataset(1.0)["dtm"].values, equal_nan=True)
 
 
-def test_worker_settings_must_match_the_registered_run(provider, tmp_path):
+def test_a_part_with_other_settings_never_counts_the_tiles_of_another_run(provider, tmp_path):
     common = {"resolution": 1.0, "bbox": BBOX, "year": YEAR, "tile_size": 250.0}
-    store = ALSZarrStore(str(tmp_path / "s.zarr"))
-    compute_dtm(provider, store, **common, coordination="register")
-    with pytest.raises(RuntimeError, match="no registered run"):
-        compute_dtm(
-            provider, store, **common, coordination="worker", tile_indices=[0], dtm_method="idw"
-        )
+    compute_dtm(provider, _open(tmp_path), **common, part=(0, 2))
+    compute_dtm(provider, _open(tmp_path), **common, part=(1, 2), dtm_method="idw")
+    store = _open(tmp_path)
+    assert store.run_record("dtm", 1.0, YEAR)["status"] == "running"  # neither run is whole
+    compute_dtm(provider, _open(tmp_path), **common, part=(0, 2), dtm_method="idw")
+    assert _open(tmp_path).run_record("dtm", 1.0, YEAR)["status"] == "complete"
+    single = _open(tmp_path, "single.zarr")
+    compute_dtm(provider, single, **common, dtm_method="idw")
+    assert np.array_equal(single.to_dataset(1.0)["dtm"].values,
+                          _open(tmp_path).to_dataset(1.0)["dtm"].values, equal_nan=True)  # fmt: skip
+
+
+def test_overwrite_is_refused_with_parts(provider, tmp_path):
+    with pytest.raises(ValueError, match="overwrite=True clears the year"):
+        compute_dtm(provider, _open(tmp_path), resolution=1.0, bbox=BBOX, year=YEAR,
+                    tile_size=250.0, part=(0, 2), overwrite=True)  # fmt: skip
+
+
+def test_jobs_of_different_years_build_the_same_time_axis(provider, tmp_path):
+    compute_dtm(provider, _open(tmp_path), resolution=1.0, bbox=BBOX, year=YEAR, tile_size=250.0)
+    a, b = _open(tmp_path), _open(tmp_path)  # both opened before either adds a year
+    years = [YEAR + 2, YEAR + 1, YEAR]
+    a.prepare_tile_writes(["dtm"], 1.0, YEAR + 1, years=years)
+    b.prepare_tile_writes(["dtm"], 1.0, YEAR + 2, years=years)
+    group = _open(tmp_path)._root["1m"]
+    assert list(group["time"][:]) == [YEAR, YEAR + 1, YEAR + 2]
+    assert group["dtm"].shape[0] == 3
+
+
+def test_year_tiles_come_from_the_manifest_and_parts_share_them():
+    from alsdb.products._tiling import split_part, year_tiles
+
+    manifest = {
+        "a.laz": {
+            "status": "ok",
+            "year": 2023,
+            "n_points": 5,
+            "bbox": [0, 500, 1000, 1000],
+        },
+        "b.laz": {
+            "status": "ok",
+            "year": 2023,
+            "n_points": 5,
+            "bbox": [1500, 0, 1999, 499],
+        },
+        "c.laz": {"status": "ok", "year": 2024, "n_points": 5, "bbox": [0, 0, 2000, 1000]},
+        "d.laz": {"status": "failed", "year": 2023, "bbox": [0, 0, 2000, 1000]},
+    }
+
+    grid = GridSpec.from_bbox((0.0, 0.0, 2000.0, 1000.0), 1.0)  # 2 x 4 tiles of 500 m
+    assert year_tiles(manifest, grid, 500.0, 2023) == [0, 1, 7]  # edges exclusive
+    assert year_tiles(manifest, grid, 500.0, 2024) == list(range(8))
+    assert year_tiles({}, grid, 500.0, 2023) is None
+    shares = [split_part(range(8), 4, (i, 3)) for i in range(3)]
+    assert sorted(t for share in shares for t in share) == list(range(8)) and [
+        len(x) for x in shares
+    ] == [2, 3, 3]
+    with pytest.raises(ValueError):
+        split_part(range(8), 4, (3, 3))
 
 
 def test_array_exists_lists_the_schema_instead_of_opening_the_array(tmp_path, monkeypatch):
@@ -156,28 +202,35 @@ def test_ingest_without_consolidation_leaves_the_metadata_unconsolidated(tmp_pat
     assert db.load_manifest()[Path(files[0]).name]["status"] == "ok"
 
 
-def test_registering_again_replaces_an_unfinished_run_but_not_a_completed_one(tmp_path):
+def test_new_input_starts_a_new_run_but_never_replaces_a_completed_one(tmp_path):
     db, *_ = _array(tmp_path, "rereg")
     common = {"resolution": 1.0, "bbox": BBOX, "year": YEAR, "tile_size": 250.0}
-    store = ALSZarrStore(str(tmp_path / "s.zarr"))
-    compute_dtm(db, store, **common, coordination="register")
-    compute_dtm(db, store, **common, coordination="worker", tile_indices=[0, 1])
-    assert store.completed_tiles("dtm", 1.0, YEAR) == {0, 1}
+    compute_dtm(db, _open(tmp_path), **common, part=(0, 2))
     x, y, attrs = _make_synthetic_points(np.random.default_rng(1))  # more input: new fragments
     db.write(x[:10], y[:10], YEAR, {k: v[:10] for k, v in attrs.items()})
-    with pytest.raises(RuntimeError, match="no registered run"):  # workers notice the change
-        compute_dtm(db, store, **common, coordination="worker", tile_indices=[2])
-    compute_dtm(
-        db, store, **common, coordination="register"
-    )  # unfinished: replaced, stale tiles cleared
-    assert ALSZarrStore(str(tmp_path / "s.zarr")).completed_tiles("dtm", 1.0, YEAR) == set()
-    compute_dtm(db, store, **common, coordination="worker", tile_indices=list(range(16)))
-    compute_dtm(db, store, **common, coordination="finish")
+    compute_dtm(db, _open(tmp_path), **common, part=(1, 2))  # a new run: part 0 is stale
+    store = _open(tmp_path)
+    assert store.run_record("dtm", 1.0, YEAR)["status"] == "running"
+    assert len(store.completed_tiles("dtm", 1.0, YEAR)) == 8
+    compute_dtm(db, _open(tmp_path), **common, part=(0, 2))
+    assert _open(tmp_path).run_record("dtm", 1.0, YEAR)["status"] == "complete"
     db.write(x[10:20], y[10:20], YEAR, {k: v[10:20] for k, v in attrs.items()})
     with pytest.raises(ValueError, match="different processing configuration"):
-        compute_dtm(
-            db, store, **common, coordination="register"
-        )  # completed: kept unless overwrite
+        compute_dtm(db, _open(tmp_path), **common, part=(0, 2))  # completed: kept unless overwrite
+
+
+def test_an_integer_bbox_keeps_the_points_of_its_last_metre(tmp_path):
+    """tiledb-py slices integers half-open: (x0, y0, x1, y1) as ints lost x1 - 1 < X <= x1."""
+    db, *_ = _array(tmp_path, "edges")
+    x0, y0 = int(BBOX[0]), int(BBOX[1])
+    xs = np.array([x0 + 10.0, x0 + 99.5, x0 + 100.0, x0 + 50.0])  # last metre and the edge itself
+    ys = np.array([y0 + 10.0, y0 + 50.0, y0 + 50.0, y0 + 99.7])
+    attrs = {"Z": np.full(4, 100.0), "Classification": np.full(4, 5, np.uint8)}
+    db.write(xs, ys, YEAR + 1, attrs)
+    box = (x0, y0, x0 + 100, y0 + 100)
+    ints = query_to_array(db, box, YEAR + 1, attributes=("Z",))
+    floats = query_to_array(db, tuple(map(float, box)), YEAR + 1, attributes=("Z",))
+    assert len(ints) == len(floats) == 4
 
 
 def test_tile_queries_retry_s3_throttling_but_not_other_errors(tmp_path, monkeypatch):
@@ -283,7 +336,7 @@ def test_a_worker_that_never_exits_does_not_block_the_pool_shutdown():
     import time
     from concurrent.futures import ProcessPoolExecutor
 
-    from alsdb.products._tiling import _shutdown_pool
+    from alsdb.utils.parallel import _shutdown_pool
 
     pool = ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn"))
     pool.submit(time.sleep, 3600)  # a worker stuck for an hour

@@ -32,14 +32,26 @@ than as a separate Zarr array, which avoids object-dtype compatibility issues
 across Zarr versions.  :meth:`to_dataset` writes it via rioxarray so the
 returned :class:`xarray.Dataset` is CRS-aware.
 
-Concurrent tile writes
-----------------------
-Multiple threads may call :meth:`write_tile` simultaneously for different
-spatial regions (which the tiling guarantees are non-overlapping).  Zarr
-writes each chunk to a separate file atomically, so concurrent writes to
-different chunks are safe. A per-resolution threading lock currently protects
-the entire tile write, including time-axis resize and index lookup, to prevent
-partial-chunk and metadata races between tiles.
+Runs and concurrent writes
+--------------------------
+Each product run (variable, resolution, year) has a record (status,
+settings, input fingerprint) and one empty marker object per written tile,
+under the root group ``_alsdb_tiles``::
+
+    _alsdb_tiles/<res>/<variable>/<year>/run.json
+    _alsdb_tiles/<res>/<variable>/<year>/<fingerprint[:16]>/<tile index>
+
+Records and markers are independent objects, never read-modify-written, so
+jobs on many nodes (``part=(i, n)`` of the surface products) and jobs of other
+years can write side by side; markers sit under their run's settings, so a run
+never counts another's tiles. Stores written before keep their records in the
+array attribute ``processing_runs`` and their markers directly under the year;
+both are still read.
+
+Tiles are non-overlapping chunks, and Zarr writes each chunk as one object, so
+concurrent tile writes are safe. The time axis and array shapes are set before
+the tiles (:meth:`prepare_tile_writes`); within one store instance a
+per-resolution lock serialises metadata updates.
 
 Usage::
 
@@ -68,6 +80,8 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import threading
 from pathlib import Path
@@ -118,6 +132,12 @@ def _res_str(resolution: float) -> str:
     if resolution == int(resolution):
         return f"{int(resolution)}m"
     return f"{resolution}m"
+
+
+def _fingerprint(configuration) -> str:
+    """sha256 of *configuration* as canonical JSON: the identity of a run."""
+    encoded = json.dumps(configuration, sort_keys=True, allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _same_configuration(record, fingerprint):
@@ -189,6 +209,9 @@ class ALSZarrStore:
         # and tile markers: metadata updates are noted here for the parent.
         self._in_worker = False
         self._pending_years: set[tuple[str, str, int]] = set()
+        # Fingerprint of the run each (resolution, variable, year) writes, so
+        # worker processes mark their tiles under the run they belong to.
+        self._runs: dict[tuple[str, str, int], str] = {}
 
     # ------------------------------------------------------------------
     # Worker processes
@@ -196,21 +219,31 @@ class ALSZarrStore:
 
     def __getstate__(self) -> dict:
         """Return the picklable state: where the store is, not its open handles."""
-        return {"path": self.path, "storage_options": self._storage_options}
+        return {"path": self.path, "storage_options": self._storage_options, "runs": self._runs}
 
     def __setstate__(self, state: dict) -> None:
         """Reopen the store in a worker process, in chunk-writing mode."""
         self.__init__(state["path"], mode="r+", storage_options=state["storage_options"])
+        self._runs = dict(state.get("runs", {}))
         self._in_worker = True
 
-    def prepare_tile_writes(self, variables, resolution: float, year: int) -> None:
+    def prepare_tile_writes(self, variables, resolution: float, year: int, years=()) -> None:
         """Size *variables* for *year* and create the tile-marker group now.
 
         After this, :meth:`write_tile` and :meth:`mark_tile_complete` only
         write chunks and marker objects, which worker processes can do side
         by side; the time axis and array shapes are no longer touched.
+
+        *years* (e.g. every survey year of the input) are added to the time
+        axis with *year*, in one step and in sorted order: jobs of different
+        years that prepare the same store at the same moment then all write
+        the same axis instead of each appending its own year at the same
+        index.
         """
         res_key = _res_str(resolution)
+        if years:
+            with self._group_lock(res_key):
+                self._add_years(self._root[res_key], sorted({int(y) for y in years} | {int(year)}))
         for variable in variables:
             self._sized_array(res_key, variable, int(year))
         self._ensure_tile_group()
@@ -230,10 +263,16 @@ class ALSZarrStore:
             return
         for res_key, variable, year in sorted(set(written)):
             with self._group_lock(res_key):
-                arr = self._root[res_key][variable]
-                years = list(arr.attrs.get("data_years", []))
-                if year not in years:
+                # Read again after writing: a job closing another year of the
+                # same array at the same moment can overwrite the attributes.
+                for _ in range(5):
+                    arr = self._root[res_key][variable]
+                    years = list(arr.attrs.get("data_years", []))
+                    if year in years:
+                        break
                     arr.attrs["data_years"] = sorted(years + [year])
+                else:
+                    raise RuntimeError(f"could not record {year} in {variable}.data_years")
                 self._years_recorded.add((res_key, variable, year))
 
     # ------------------------------------------------------------------
@@ -400,6 +439,15 @@ class ALSZarrStore:
         tile_size:
             Chunk size in CRS units.
         """
+        from zarr.errors import ContainsArrayError, ContainsGroupError
+
+        try:
+            self._ensure_group(variable, resolution, bbox, crs_wkt, tile_size)
+        except (ContainsArrayError, ContainsGroupError):
+            # Another job created it a moment ago: what exists is checked again.
+            self._ensure_group(variable, resolution, bbox, crs_wkt, tile_size)
+
+    def _ensure_group(self, variable, resolution, bbox, crs_wkt, tile_size) -> None:
         res_key = _res_str(resolution)
         with self._group_lock(res_key):
             if res_key in self._root:
@@ -443,77 +491,119 @@ class ALSZarrStore:
     def check_run(self, variable, resolution, year, configuration, *, overwrite=False):
         """Return True only for a completed run with identical provenance.
 
-        Existing untracked data cannot be silently reused. Failed/running runs
-        with the same configuration are restarted and their old slice cleared.
+        Raises for a completed run with other settings or input (and for
+        untracked data) unless *overwrite*: finished products are never
+        replaced silently. An unfinished run with other settings is simply
+        superseded by :meth:`begin_run`.
         """
-        import hashlib
-        import json
-
-        encoded = json.dumps(configuration, sort_keys=True, allow_nan=False)
-        fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
-        key = _res_str(resolution)
-        if key not in self._root or variable not in self._root[key]:
-            return False
-        records = dict(self._root[key][variable].attrs.get("processing_runs", {}))
-        record = records.get(str(year))
         if overwrite:
             return False
+        record = self.run_record(variable, resolution, year)
         if record is None:
             if self.has_data(variable, resolution, year):
                 raise ValueError(
                     f"{variable}/{year} has no processing provenance; use overwrite=True"
                 )
             return False
-        if not _same_configuration(record, fingerprint):
+        if record["status"] != "complete":
+            return False
+        if not _same_configuration(record, _fingerprint(configuration)):
             raise ValueError(
                 f"{variable}/{year} has a different processing configuration; use overwrite=True"
             )
-        return record["status"] == "complete"
+        return True
 
-    def begin_run(self, variable, resolution, year, configuration, variables, *, resume=False):
-        """Mark an attempt running; clear stale data unless resuming the same run.
+    def begin_run(
+        self, variable, resolution, year, configuration, variables, *, resume=False, shared=False
+    ):
+        """Record a run of *variable*/*year* as running; returns True if it resumes one.
 
-        With ``resume=True`` and an existing record carrying the same
-        configuration fingerprint (an interrupted or failed attempt), written
-        tiles and their completion markers are kept so the caller can skip
-        them via :meth:`completed_tiles`. Otherwise the year slice of every
-        name in *variables* and the run's tile markers are cleared.
+        With ``resume=True`` and an existing run of the same configuration
+        (interrupted, failed, or started by another job), its written tiles
+        count: :meth:`completed_tiles` lists them.
 
-        Returns ``True`` if the run is resumed, ``False`` if started fresh.
+        Otherwise the run starts fresh. Tile markers are kept per
+        configuration, so a fresh run never counts the tiles of another one.
+        A single caller (``shared=False``) also clears the year slice of every
+        name in *variables* and the old markers. Calls that fill the store
+        side by side (``shared=True``) never delete anything: another job may
+        be writing, and each tile of the new run overwrites its chunks.
         """
-        import hashlib
-        import json
-
         key = _res_str(resolution)
         configuration = json.loads(json.dumps(configuration, sort_keys=True, allow_nan=False))
-        fingerprint = hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
+        fingerprint = _fingerprint(configuration)
         with self._group_lock(key):
             self._invalidate_caches(key)
-            group = self._root[key]
-            arr = group[variable]
-            records = dict(arr.attrs.get("processing_runs", {}))
-            previous = records.get(str(year))
+            previous = self.run_record(variable, resolution, year)
             resumed = bool(resume and previous and _same_configuration(previous, fingerprint))
-            records[str(year)] = {
+            if not resumed and not shared:
+                self._delete_prefix(self._year_prefix(key, variable, year))
+                group = self._root[key]
+                years = np.asarray(group["time"][:])
+                found = np.flatnonzero(years == year)
+                if len(found):
+                    t = int(found[0])
+                    for name in variables:
+                        if name in group and group[name].shape[0] > t:
+                            self._clear_time_slice(group[name], t)
+                            group[name].attrs["data_years"] = [
+                                y for y in group[name].attrs.get("data_years", []) if y != year
+                            ]
+            record = {
                 "status": "running",
                 "fingerprint": fingerprint,
                 "configuration": configuration,
             }
-            arr.attrs["processing_runs"] = records
-            if resumed:
-                return True
-            self._delete_prefix(self._tiles_prefix(key, variable, year))
-            years = np.asarray(group["time"][:])
-            found = np.flatnonzero(years == year)
-            if len(found):
-                t = int(found[0])
-                for name in variables:
-                    if name in group and group[name].shape[0] > t:
-                        self._clear_time_slice(group[name], t)
-                        group[name].attrs["data_years"] = [
-                            y for y in group[name].attrs.get("data_years", []) if y != year
-                        ]
-            return False
+            if previous != record:
+                self._write_record(key, variable, year, record)
+            self._runs[(key, variable, int(year))] = fingerprint
+            return resumed
+
+    def run_record(self, variable, resolution, year) -> dict | None:
+        """Return the run record of *variable*/*year* (status, fingerprint, configuration), or None.
+
+        Records are one object per run, so jobs of other years or products
+        never overwrite each other's. Stores written before keep theirs in
+        the array's ``processing_runs`` attribute, read as a fallback.
+        """
+        from zarr.core.buffer import default_buffer_prototype
+        from zarr.core.sync import sync
+
+        key = _res_str(resolution)
+        raw = sync(
+            self._root.store.get(self._record_key(key, variable, year), default_buffer_prototype())
+        )
+        if raw is not None:
+            return json.loads(raw.to_bytes())
+        try:
+            records = self._root[key][variable].attrs.get("processing_runs", {})
+        except KeyError:
+            return None
+        record = records.get(str(year))
+        return {**record, "legacy": True} if record else None
+
+    def _write_record(self, res_key, variable, year, record) -> None:
+        from zarr.core.buffer import default_buffer_prototype
+        from zarr.core.sync import sync
+
+        self._ensure_tile_group()
+        data = json.dumps({k: v for k, v in record.items() if k != "legacy"}, sort_keys=True)
+        sync(
+            self._root.store.set(
+                self._record_key(res_key, variable, year),
+                default_buffer_prototype().buffer.from_bytes(data.encode()),
+            )
+        )
+
+    def grid_bbox(self, resolution) -> tuple[float, float, float, float] | None:
+        """Return the bbox of the store's grid at *resolution*, or None before the first run."""
+        key = _res_str(resolution)
+        if key not in self._root:
+            return None
+        attrs = self._root[key].attrs
+        x0, y1 = float(attrs["x_origin"]), float(attrs["y_origin"])
+        res = float(attrs["resolution"])
+        return (x0, y1 - int(attrs["ny"]) * res, x0 + int(attrs["nx"]) * res, y1)
 
     # ------------------------------------------------------------------
     # Raw store helpers (chunk sweep, tile completion markers)
@@ -553,15 +643,32 @@ class ALSZarrStore:
             return
         self._delete_prefix(self._store_key(arr.path, "c", t) + "/")
 
-    def _tiles_prefix(self, res_key: str, variable: str, year: int) -> str:
+    def _year_prefix(self, res_key: str, variable: str, year: int) -> str:
         return self._store_key("_alsdb_tiles", res_key, variable, int(year)) + "/"
+
+    def _record_key(self, res_key: str, variable: str, year: int) -> str:
+        return self._year_prefix(res_key, variable, year) + "run.json"
+
+    def _tiles_prefix(self, res_key: str, variable: str, year: int) -> str:
+        """Where the tile markers of the current run of *variable*/*year* live."""
+        fingerprint = self._runs.get((res_key, variable, int(year)))
+        if fingerprint is None:
+            record = self.run_record(variable, float(res_key.rstrip("m")), year)
+            if record is None or record.get("legacy"):
+                # Runs recorded in the array attributes kept their markers
+                # directly under the year.
+                return self._year_prefix(res_key, variable, year)
+            fingerprint = record["fingerprint"]
+        return self._year_prefix(res_key, variable, year) + fingerprint[:16] + "/"
 
     def mark_tile_complete(self, variable, resolution, year, tile_index) -> None:
         """Record that *tile_index* of the current run of *variable*/*year* is written.
 
         One empty object per tile (independent keys, so concurrent workers
-        never contend). Stored under a root-level ``_alsdb_tiles`` zarr group
-        so hierarchy listings don't warn about unrecognised objects.
+        never contend), under the run's configuration: a run with other
+        settings never counts them. Stored under a root-level
+        ``_alsdb_tiles`` zarr group so hierarchy listings don't warn about
+        unrecognised objects.
         """
         from zarr.core.buffer import default_buffer_prototype
         from zarr.core.sync import sync
@@ -580,16 +687,16 @@ class ALSZarrStore:
     def completed_tiles(self, variable, resolution, year) -> set[int]:
         """Tile indices marked complete for the current run of *variable*/*year*."""
         prefix = self._tiles_prefix(_res_str(resolution), variable, year)
-        return {int(k.rsplit("/", 1)[1]) for k in self._list_prefix(prefix)}
+        names = (k[len(prefix) :] for k in self._list_prefix(prefix))
+        return {int(n) for n in names if n.isdigit()}
 
     def finish_run(self, variable, resolution, year, *, failed=False):
-        """Mark a processing run as complete or failed."""
+        """Mark the current run of *variable*/*year* complete (or failed)."""
         key = _res_str(resolution)
         with self._group_lock(key):
-            arr = self._root[key][variable]
-            records = dict(arr.attrs["processing_runs"])
-            records[str(year)]["status"] = "failed" if failed else "complete"
-            arr.attrs["processing_runs"] = records
+            record = self.run_record(variable, resolution, year)
+            record["status"] = "failed" if failed else "complete"
+            self._write_record(key, variable, year, record)
 
     # ------------------------------------------------------------------
     # Writing
@@ -703,6 +810,33 @@ class ALSZarrStore:
                 self._arrays[(res_key, variable, year)] = cached
             return cached
 
+    def _add_years(self, grp, years) -> None:
+        """Append the *years* missing from the time axis (sorted), and size every variable.
+
+        Caller holds the group lock. The result depends only on the axis
+        found and *years*, so concurrent callers with the same *years* write
+        identical values; a caller that finds another one's axis afterwards
+        refuses to go on rather than write into the wrong slice.
+        """
+        time_arr = grp["time"]
+        existing = [int(y) for y in time_arr[:]] if time_arr.shape[0] else []
+        missing = [y for y in years if y not in existing]
+        if missing:
+            final = existing + missing
+            time_arr.resize((len(final),))
+            time_arr[len(existing) :] = np.asarray(missing, dtype=np.int32)
+            logger.debug("ALSZarrStore: appended years %s", missing)
+        ny, nx = int(grp.attrs["ny"]), int(grp.attrs["nx"])
+        axis = [int(y) for y in grp["time"][:]]
+        if len(set(axis)) != len(axis) or not set(years) <= set(axis):
+            raise RuntimeError(
+                f"time axis {axis} of {grp.path} was changed by another job while adding "
+                f"{list(years)}: rerun (each year must appear once)"
+            )
+        for name in grp.array_keys():
+            if name not in _COORD_ARRAYS and grp[name].shape[0] < len(axis):
+                grp[name].resize((len(axis), ny, nx))
+
     def _upsert_year(self, grp, year: int) -> int:
         """Return the time index for *year*, appending a new slice if needed.
 
@@ -711,31 +845,8 @@ class ALSZarrStore:
         Also ensures every data variable in the group is at least (t+1) deep —
         this handles variables added after the time axis was already populated.
         """
-        time_arr = grp["time"]
-        existing = time_arr[:] if time_arr.shape[0] > 0 else np.array([], dtype=np.int32)
-        match = np.where(existing == year)[0]
-
-        if len(match):
-            t = int(match[0])
-        else:
-            # New year: grow time coordinate and all existing data arrays
-            t = int(time_arr.shape[0])
-            time_arr.resize((t + 1,))
-            time_arr[t] = year
-            logger.debug("ALSZarrStore: appended year %d at t=%d", year, t)
-
-        # Resize any variable whose time axis is too short (covers both
-        # newly appended years and variables added after the time axis grew)
-        ny = int(grp.attrs["ny"])
-        nx = int(grp.attrs["nx"])
-        for name in grp.array_keys():
-            if name in _COORD_ARRAYS:
-                continue
-            arr = grp[name]
-            if arr.shape[0] <= t:
-                arr.resize((t + 1, ny, nx))
-
-        return t
+        self._add_years(grp, [int(year)])
+        return int(np.flatnonzero(np.asarray(grp["time"][:]) == year)[0])
 
     # ------------------------------------------------------------------
     # Reading

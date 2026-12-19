@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -23,7 +24,7 @@ from alsdb.methods.classification import ClassificationConfig
 from alsdb.providers.tiledb_provider import TileDBProvider
 from alsdb.tile.tile import Tile
 from alsdb.utils.retry import retry_transient, retrying
-from alsdb.utils.schema import TileDBSchemaConfig, create_schema
+from alsdb.utils.schema import TileDBSchemaConfig, check_on_grid, create_schema, scale_grids
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,79 @@ def _classification_neighbors(paths: list[Path], buffer: float) -> dict[Path, tu
         intersects[index] = False
         result[path] = tuple(paths[i] for i in np.flatnonzero(intersects))
     return result
+
+
+def _same_coordinates(a: str, b: str) -> bool:
+    """Whether CRS *a* and *b* give points the same coordinates (e.g. EPSG:3042 and 25830).
+
+    PNOA headers carry EPSG:3042 (ETRS89 / UTM 30N, northing-easting axis
+    order) for files of zone 30 whose neighbours carry 25830: a LAS file
+    stores easting as X whatever the axis order, so both hold the same
+    coordinates. Compared through their PROJ strings, which leave the axis
+    order out (``CRS.equals(ignore_axis_order=True)`` still told these apart).
+    """
+    if a == b:
+        return True
+    import warnings
+
+    from pyproj import CRS
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # to_proj4 warns that it drops information
+            pa, pb = CRS.from_user_input(a).to_proj4(), CRS.from_user_input(b).to_proj4()
+    except Exception:  # noqa: BLE001 - an unparsable CRS is simply not the same
+        return False
+    return bool(pa) and pa == pb
+
+
+def _fragment_stamps(names: list[str]) -> list[tuple[int, int]]:
+    """Timestamp ranges ``(t1, t2)`` of fragment folder names ``__t1_t2_uuid_v``."""
+    stamps = []
+    for name in names:
+        parts = name.rstrip("/").rsplit("/", 1)[-1].lstrip("_").split("_")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            stamps.append((int(parts[0]), int(parts[1])))
+    return stamps
+
+
+#: Ingest memory per file, measured on PNOA (11 M points: 2.5 GB, 36x the LAZ)
+#: and Brazil (72 M points: 14.7 GB, 43x) without classification.
+INGEST_BASE_BYTES = 0.3e9
+INGEST_BYTES_PER_LAZ_BYTE = 45
+
+
+def _ingest_workers(n_workers: int, paths: list[Path], budget: float | None = None) -> int:
+    """At most *n_workers* files at once, as many as fit in memory with the largest file."""
+    from alsdb.products._tiling import memory_budget
+
+    sizes = [p.stat().st_size for p in paths if p.exists()]
+    if n_workers <= 1 or not sizes:
+        return max(1, n_workers)
+    per_file = INGEST_BASE_BYTES + INGEST_BYTES_PER_LAZ_BYTE * max(sizes)
+    budget = memory_budget() if budget is None else budget
+    fit = max(1, int(0.9 * budget // per_file))
+    if fit < n_workers:
+        logger.info("%d workers instead of %d: %.1f GB per file (largest %.0f MB) in %.0f GB",
+                    fit, n_workers, per_file / 1e9, max(sizes) / 1e6, budget / 1e9)  # fmt: skip
+    return min(n_workers, fit)
+
+
+_INGEST_WORKER: dict = {}
+
+
+def _init_ingest_worker(db: "ALSDatabase", options: dict, log_level: int) -> None:
+    """Set up one ingest worker process (the database arrives pickled, with its config)."""
+    from alsdb import setup_logging
+
+    setup_logging(log_level)  # a spawned process starts without the caller's logging
+    _INGEST_WORKER.update(db=db, options=options)
+
+
+def _ingest_in_worker(item: tuple[Path, tuple[Path, ...]]) -> tuple[str, int, dict]:
+    """Ingest one file in a worker process."""
+    path, context = item
+    return _INGEST_WORKER["db"]._ingest_file(path, context, **_INGEST_WORKER["options"])
 
 
 def _keep_crs(tile_crs: str, stored_crs: str | None) -> str:
@@ -194,6 +268,7 @@ class ALSDatabase(TileDBProvider):
             Stored in array metadata so subsequent ingestions can validate CRS
             consistency.
         """
+        self._grids = None  # the schema's scaled fields, read again at the next write
         if self.array_exists():
             if not overwrite:
                 logger.debug("Array already exists at %s — skipping creation.", self.array_uri)
@@ -354,11 +429,26 @@ class ALSDatabase(TileDBProvider):
     # Writes (retried after transient S3 failures)
     # ------------------------------------------------------------------
 
+    def _write_to_tiledb(
+        self, coords: tuple, data: dict[str, np.ndarray], timestamp: int | None = None
+    ) -> None:
+        # Scaled fields (z_scale, xy_scale) round to their grid: refuse values off it.
+        grids = getattr(self, "_grids", None)
+        if grids is None:
+            grids = self._grids = scale_grids(self.schema)
+        fields = {"X": coords[0], "Y": coords[1], **data}
+        for name, (step, offset) in grids.items():
+            if name in fields:
+                check_on_grid(name, fields[name], step, offset)
+        self._write_points(coords, data, timestamp)
+
     # Retried as a whole: a failure before the commit leaves no fragment, so
     # the write can be made again (see alsdb.utils.retry).
     @retrying("write points")
-    def _write_to_tiledb(self, coords: tuple, data: dict[str, np.ndarray]) -> None:
-        with tiledb.open(self.array_uri, mode="w", ctx=self.ctx) as array:
+    def _write_points(
+        self, coords: tuple, data: dict[str, np.ndarray], timestamp: int | None = None
+    ) -> None:
+        with tiledb.open(self.array_uri, mode="w", ctx=self.ctx, timestamp=timestamp) as array:
             array[coords] = data
 
     @retrying("write array metadata")
@@ -454,13 +544,17 @@ class ALSDatabase(TileDBProvider):
         if crs == _NO_CRS and stored_crs and stored_crs != _NO_CRS:
             # Header without a CRS (e.g. Sustainable Landscapes Brazil, DE-Hai):
             # trust the CRS the array was created with instead of rejecting it.
-            logger.info(
+            logger.debug(
                 "%s has no CRS in its header; using the array's %s",
                 filename,
                 _short_crs(stored_crs),
             )
             crs = stored_crs
 
+        if stored_crs and stored_crs != crs and _same_coordinates(stored_crs, crs):
+            logger.debug("%s: %s holds the same coordinates as the array's %s",
+                         filename, _short_crs(crs), _short_crs(stored_crs))  # fmt: skip
+            crs = stored_crs
         if stored_crs and stored_crs != crs:
             raise ValueError(
                 f"CRS mismatch: array was created with {stored_crs!r}, "
@@ -473,6 +567,7 @@ class ALSDatabase(TileDBProvider):
         # S3 objects in TileDB's sparse array model; only a single write avoids this.
         if not self.array_exists():
             self.create(crs=crs)
+        self._check_domain(tile, filename)
 
         xs, ys, attr_chunks = [], [], []
         for x, y, attrs in tile.iter_chunks(chunk_size=chunk_size):
@@ -514,7 +609,16 @@ class ALSDatabase(TileDBProvider):
                 ]
             )
 
-        self._write_to_tiledb((x_all, y_all, year_arr), attrs_all)
+        # Crash safety: the fragment is written at a timestamp recorded first,
+        # so a file whose write was interrupted before its entry became "ok"
+        # can have exactly its fragment removed (_recover_interrupted) instead
+        # of being stored twice, without listing every fragment's metadata.
+        stamp = time.time_ns() // 1_000_000
+        self._save_manifest_entry(
+            filename,
+            {"status": "writing", "fragment_timestamp": stamp, "ts": datetime.now(UTC).isoformat()},
+        )
+        self._write_to_tiledb((x_all, y_all, year_arr), attrs_all, timestamp=stamp)
 
         logger.debug(
             "Wrote %d pts from %s (year=%d, crs=%s) → %s",
@@ -528,15 +632,124 @@ class ALSDatabase(TileDBProvider):
         entry = {
             "year": year,
             "crs": crs,
-            "bbox": list(tile.points_bbox),
+            # Extent of the stored points (after any reprojection): products
+            # take the tiles holding a year's points from it.
+            "bbox": [
+                float(x_all.min()),
+                float(y_all.min()),
+                float(x_all.max()),
+                float(y_all.max()),
+            ],
             "n_points": total,
             "status": "ok",
+            "fragment_timestamp": stamp,
             "ts": datetime.now(UTC).isoformat(),
         }
+        if tile.dropped_outside_header:
+            entry["dropped_outside_header"] = tile.dropped_outside_header
         if tile.classification_config.active:
             entry["classification"] = tile.classification_config.to_dict()
             entry["classification_hash"] = tile.classification_config.fingerprint
         return total, entry
+
+    def _check_domain(self, tile: ALSTile, filename: str) -> None:
+        """Refuse a file whose header bounds reach outside the array's X/Y domain.
+
+        Checked before any point is read; TileDB would otherwise reject the
+        write only after the whole file was read ("out of domain bounds").
+        Skipped when the points are reprojected (the header is in another CRS).
+        """
+        bounds = tile.header_bounds
+        if bounds is None or tile.reprojects:
+            return
+        domain = self.schema.domain
+        for dim, lo, hi in (("X", bounds[0], bounds[3]), ("Y", bounds[1], bounds[4])):
+            d0, d1 = domain.dim(dim).domain
+            if lo < d0 or hi > d1:
+                raise ValueError(
+                    f"{filename}: {dim} from {lo} to {hi} reaches outside the array's {dim} "
+                    f"domain [{d0}, {d1}]; create the array with a TileDBSchemaConfig "
+                    "whose domain holds the data"
+                )
+
+    def _recover_interrupted(self, manifest: dict[str, dict], names: set[str]) -> set[str]:
+        """Remove the fragments of interrupted writes among *names*; return files to leave alone.
+
+        A file whose entry still says ``"writing"`` was interrupted between
+        writing its fragment and recording it (a killed process): its
+        fragment, if committed, is the one at the recorded timestamp, deleted
+        here so the file is ingested once, not twice. When that timestamp is
+        shared with a recorded file or lies inside a merged fragment
+        (:meth:`optimize` ran since), the fragment cannot be removed alone:
+        the file is left out and named. Run one ingest per array at a time:
+        another ingest's files are "writing" while it runs.
+        """
+        writing = {n: e for n, e in manifest.items()
+                   if n in names and e.get("status") == "writing"}  # fmt: skip
+        if not writing:
+            return set()
+        vfs = tiledb.VFS(ctx=self.ctx)
+        folder = self.array_uri.rstrip("/") + "/__fragments"
+        listed = retry_transient(vfs.ls, folder, what="list fragments") if retry_transient(
+            vfs.is_dir, folder, what="list fragments") else []  # fmt: skip
+        stamps = _fragment_stamps(listed)
+        recorded = {
+            e.get("fragment_timestamp") for e in manifest.values() if e.get("status") == "ok"
+        }
+        blocked = set()
+        for name, entry in writing.items():
+            stamp = entry.get("fragment_timestamp")
+            hits = [s for s in stamps if stamp is not None and s[0] <= stamp <= s[1]]
+            if not hits:
+                logger.info("%s: interrupted before its fragment was written; ingesting it", name)
+                continue
+            if stamp in recorded or any(s != (stamp, stamp) for s in hits):
+                logger.error(
+                    "%s: its write was interrupted and its fragment (timestamp %d) cannot be "
+                    "removed alone (shared with another file or merged); left out: delete the "
+                    "fragment by hand, then its manifest entry",
+                    name,
+                    stamp,
+                )
+                blocked.add(name)
+                continue
+            retry_transient(tiledb.Array.delete_fragments, self.array_uri, stamp, stamp,
+                            ctx=self.ctx, what="delete an interrupted fragment")  # fmt: skip
+            logger.warning("%s: deleted the fragment of an interrupted write; ingesting it again",
+                           name)  # fmt: skip
+        return blocked
+
+    def _ingest_file(
+        self,
+        path: Path,
+        context: tuple[Path, ...] = (),
+        *,
+        stage_dir: str | Path | None = None,
+        **options,
+    ) -> tuple[str, int, dict]:
+        """Ingest one file with a TileDB context of its own; return ``(name, points, entry)``.
+
+        With *stage_dir* the file is first copied there in one sequential read
+        and read from the copy, deleted afterwards: PDAL reading a PNOA LAZ
+        from an NFS share got ~3 MB/s, a plain copy 22 MB/s. A new context per
+        file frees TileDB's write buffers with it.
+        """
+        path = Path(path)
+        writer = self.with_config()
+        writer._schema_cache = self.schema
+        writer._exists = True
+        staged = Path(stage_dir) / uuid.uuid4().hex if stage_dir is not None else None
+        try:
+            source = path
+            if staged is not None:  # own folder: the file keeps its name (the manifest key)
+                staged.mkdir(parents=True)
+                source = staged / path.name
+                shutil.copyfile(path, source)
+            n, entry = writer._ingest_tile(source, classification_context=context, **options)
+        finally:
+            if staged is not None:
+                shutil.rmtree(staged, ignore_errors=True)
+        return path.name, n, entry
 
     def ingest(
         self,
@@ -609,6 +822,9 @@ class ALSDatabase(TileDBProvider):
                 filename,
             )
             return
+        if not overwrite and self._recover_interrupted(manifest, {filename}):
+            raise ValueError(f"{filename}: an interrupted write left a fragment that cannot "
+                             "be removed alone (see the log above)")  # fmt: skip
 
         # Read tile metadata once up front so the CRS is available before the
         # array is (re)created and is reused in _ingest_tile without a second
@@ -667,12 +883,18 @@ class ALSDatabase(TileDBProvider):
         optimize: bool = False,
         classification_workers: int | None = None,
         consolidate: bool = True,
+        parallel: str = "threads",
+        stage_dir: str | Path | None = None,
     ) -> dict[str, int]:
         """
         Ingest a list of LAZ files, skipping already-ingested ones.
 
         Consolidates the array metadata every *consolidate_every* newly
         written tiles; ``optimize=True`` also merges the fragments at the end.
+        Each file is recorded in the manifest as it finishes, so after an
+        interruption the same call goes on where it stopped: a file whose
+        write was interrupted has its fragment removed and is ingested again
+        (never stored twice). Run one ingest per array at a time.
 
         Parameters
         ----------
@@ -686,11 +908,10 @@ class ALSDatabase(TileDBProvider):
             Consolidate and vacuum the array's metadata (commits, fragment
             metadata, manifest entries) after this many files.
         n_workers:
-            Number of parallel worker threads.  ``1`` (default) runs
-            sequentially.  Values > 1 use a :class:`ThreadPoolExecutor` —
-            each worker reads a different LAZ file and appends its own TileDB
-            fragment concurrently.  The manifest is written by the main thread
-            only, so there is no race condition.
+            Files ingested at once (default 1: one after the other), lowered
+            to what fits in the memory available (about 0.3 GB + 45 times the
+            largest LAZ file each, measured without classification). The
+            manifest is written by the calling process only.
         overwrite:
             If ``True``, wipe the array and re-ingest all files from scratch,
             ignoring the manifest.  If ``False`` (default), files already
@@ -710,6 +931,18 @@ class ALSDatabase(TileDBProvider):
             the CPUs available to this process divided by *n_workers*, so
             files and runs together do not oversubscribe the machine). The
             labels do not depend on it.
+        parallel:
+            ``"threads"`` (default) or ``"processes"``. Reading and preparing
+            points holds Python's global lock, so threads level off (PNOA:
+            1 thread 2.6, 4 threads 4.5 M points/s); processes scale with the
+            cores. A process killed for lack of memory has its files retried
+            with half the processes
+            (:class:`~alsdb.utils.parallel.RetryingProcessPool`); a file that
+            kills a process running alone is recorded as failed.
+        stage_dir:
+            Local folder each file is copied to before it is read, and
+            deleted from afterwards: much faster when the files are on a
+            network share (PNOA on NFS: PDAL read ~3 MB/s, a copy 22 MB/s).
 
         Returns
         -------
@@ -717,22 +950,20 @@ class ALSDatabase(TileDBProvider):
             ``{filename: n_points_written}`` for every path in *laz_paths*.
             Skipped files have value 0.
         """
-        if classification_workers is None:
-            classification_workers = max(1, _available_cpus() // max(1, n_workers))
+        if parallel not in ("threads", "processes"):
+            raise ValueError(f"parallel must be 'threads' or 'processes', not {parallel!r}")
         chunk_size = chunk_size or (self._schema_cfg.chunk_size if self._schema_cfg else 1_000_000)
         classification_config = classification_config or ClassificationConfig(enabled=False)
         laz_paths = [Path(p) for p in laz_paths]
-        neighbors = _classification_neighbors(laz_paths, classification_config.buffer)
 
         # Pre-load manifest; filter already-ingested files unless overwrite
-        manifest = self.load_manifest()
+        manifest = {} if overwrite else self.load_manifest()
         pending: list[Path] = []
         results: dict[str, int] = {}
         for p in laz_paths:
             existing = manifest.get(p.name, {})
             if (
-                not overwrite
-                and existing.get("status") == "ok"
+                existing.get("status") == "ok"
                 and classification_config.active
                 and existing.get("classification_hash") != classification_config.fingerprint
             ):
@@ -740,11 +971,17 @@ class ALSDatabase(TileDBProvider):
                     f"{p.name} was ingested with a different classification configuration; "
                     "pass overwrite=True to rebuild the array"
                 )
-            if not overwrite and existing.get("status") == "ok":
+            if existing.get("status") == "ok":
                 logger.debug("Already ingested %s — skipping", p.name)
                 results[p.name] = 0
             else:
                 pending.append(p)
+        blocked = (
+            self._recover_interrupted(manifest, {p.name for p in pending}) if manifest else set()
+        )
+        for name in blocked:
+            results[name] = 0
+        pending = [p for p in pending if p.name not in blocked]
 
         n_skip = len(laz_paths) - len(pending)
         if n_skip:
@@ -753,6 +990,7 @@ class ALSDatabase(TileDBProvider):
         if not pending:
             logger.info("Nothing to ingest — all files already present in manifest")
             return results
+        neighbors = _classification_neighbors(laz_paths, classification_config.buffer)
 
         # Ensure the array exists (or recreate it) before dispatching workers
         # so they never race on array creation.
@@ -768,16 +1006,28 @@ class ALSDatabase(TileDBProvider):
         elif not self.array_exists():
             self.create(crs=first_crs)
 
-        stored = self.stored_crs()
+        n_workers = _ingest_workers(n_workers, pending)
+        if classification_workers is None:
+            classification_workers = max(1, _available_cpus() // n_workers)
+        options = {
+            "chunk_size": chunk_size,
+            "classification_filter": classification_filter,
+            "stored_crs": self.stored_crs(),
+            "reproject_to": reproject_to,
+            "classification_config": classification_config,
+            "classification_workers": classification_workers,
+            "stage_dir": stage_dir,
+        }
         newly_written = 0
         n_pending = len(pending)
         # ~20 progress lines regardless of file count; at least every 50 files
         progress_every = max(1, min(50, n_pending // 20))
 
         logger.info(
-            "Ingesting %d file(s) → %s  [workers=%d, consolidate_every=%d]",
+            "Ingesting %d file(s) → %s  [%s=%d, consolidate_every=%d]",
             n_pending,
             self.array_uri,
+            parallel,
             n_workers,
             consolidate_every,
         )
@@ -787,41 +1037,53 @@ class ALSDatabase(TileDBProvider):
         _total_pts = 0
         _t0 = time.monotonic()
 
-        def _worker(path: Path) -> tuple[str, int, dict]:
-            total, entry = self._ingest_tile(
-                path,
-                chunk_size,
-                classification_filter,
-                stored,
-                reproject_to=reproject_to,
-                classification_config=classification_config,
-                classification_context=neighbors[path],
-                classification_workers=classification_workers,
+        pool = None
+        if parallel == "processes" and n_workers > 1:
+            from alsdb.utils.parallel import RetryingProcessPool
+
+            pool = RetryingProcessPool(
+                n_workers,
+                initializer=_init_ingest_worker,
+                initargs_for=lambda n: (
+                    self,
+                    options,
+                    logging.getLogger("alsdb").getEffectiveLevel(),
+                ),
+                describe=lambda item: Path(item[0]).name,
             )
-            return path.name, total, entry
+
+        def finished(batch):
+            """Yield ``(path, future)`` as the files of *batch* finish."""
+            if pool is not None:
+                items = [(p, neighbors[p]) for p in batch]
+                for item, future in pool.map_unordered(_ingest_in_worker, items, give_up=True):
+                    yield item[0], future
+                return
+            with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                futures = {executor.submit(self._ingest_file, p, neighbors[p], **options): p
+                           for p in batch}  # fmt: skip
+                for future in as_completed(futures):
+                    yield futures[future], future
 
         # Process in batches so consolidation only runs after all workers in a
         # batch have finished — avoids the race where consolidate() tries to
         # access .wrt commit files that concurrent writers are still using.
-        for batch_start in range(0, n_pending, consolidate_every):
-            batch = pending[batch_start : batch_start + consolidate_every]
-
-            with ThreadPoolExecutor(max_workers=n_workers) as executor:
-                future_to_path = {executor.submit(_worker, p): p for p in batch}
-                for future in as_completed(future_to_path):
-                    path = future_to_path[future]
+        try:
+            for batch_start in range(0, n_pending, consolidate_every):
+                batch = pending[batch_start : batch_start + consolidate_every]
+                for path, future in finished(batch):
+                    filename = path.name
                     try:
-                        filename, n, entry = future.result()
+                        _, n, entry = future.result()
                         manifest[filename] = entry
                         results[filename] = n
                         if n > 0:
                             newly_written += 1
                     except Exception as exc:  # noqa: BLE001 - one bad file must not abort the whole batch
-                        filename = path.name
                         logger.error("Failed to ingest %s: %s", filename, exc)
                         manifest[filename] = {
                             "status": "failed",
-                            "error": str(exc),
+                            "error": str(exc)[:1000],
                             "ts": datetime.now(UTC).isoformat(),
                         }
                         results[filename] = 0
@@ -832,9 +1094,7 @@ class ALSDatabase(TileDBProvider):
                     if _completed % progress_every == 0 or _completed == n_pending:
                         elapsed = time.monotonic() - _t0
                         rate = _total_pts / elapsed if elapsed > 0 else 0
-                        eta = (
-                            (n_pending - _completed) * elapsed / _completed if _completed > 0 else 0
-                        )
+                        eta = (n_pending - _completed) * elapsed / _completed
                         logger.info(
                             "  [%d/%d] %5.1f%%  |  %.2f B pts  |  %5.1f M pts/s  |  ETA ~%.0f min",
                             _completed,
@@ -848,19 +1108,22 @@ class ALSDatabase(TileDBProvider):
                     # Record every tile as it finishes so progress survives crashes
                     self._save_manifest_entry(filename, manifest[filename])
 
-            # All workers in this batch are done.
-            # Consolidate only metadata — fast, near-zero memory. "array_meta"
-            # merges the per-file manifest entries, so opening the array stays
-            # quick. Fragment data consolidation is deferred to the end.
-            if newly_written > 0 and consolidate:
-                for meta_mode in ("commits", "fragment_meta", "array_meta"):
-                    try:
-                        self.consolidate(mode=meta_mode)
-                    except Exception as exc:  # noqa: BLE001 - best-effort cleanup, never fatal
-                        logger.debug("Metadata consolidation (%s) skipped: %s", meta_mode, exc)
+                # All workers in this batch are done.
+                # Consolidate only metadata — fast, near-zero memory. "array_meta"
+                # merges the per-file manifest entries, so opening the array stays
+                # quick. Fragment data consolidation is deferred to the end.
+                if newly_written > 0 and consolidate:
+                    for meta_mode in ("commits", "fragment_meta", "array_meta"):
+                        try:
+                            self.consolidate(mode=meta_mode)
+                        except Exception as exc:  # noqa: BLE001 - best-effort cleanup, never fatal
+                            logger.debug("Metadata consolidation (%s) skipped: %s", meta_mode, exc)
+        finally:
+            if pool is not None:
+                pool.close()
 
         elapsed_total = time.monotonic() - _t0
-        n_failed = sum(1 for v in manifest.values() if v.get("status") == "failed")
+        n_failed = sum(1 for p in pending if manifest.get(p.name, {}).get("status") == "failed")
         logger.info(
             "Ingestion done: %d/%d files  |  %.2f B pts  |  avg %.1f M pts/s  |  %.1f min%s",
             newly_written,

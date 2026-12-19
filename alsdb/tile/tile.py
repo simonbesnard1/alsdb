@@ -20,6 +20,13 @@ from alsdb.tile.tile_name import GenericTileName, TileNameBase
 
 logger = logging.getLogger(__name__)
 
+#: Metres a point may lie outside its file's header bounds before it counts
+#: as a corrupt record (header bounds are rounded to the coordinate scale).
+HEADER_TOLERANCE = 1.0
+#: Above this share of points outside the header, the header is what is wrong:
+#: reading fails instead of dropping real points.
+MAX_OUTSIDE_HEADER = 1e-3
+
 
 class CorruptLASError(ValueError):
     """A LAS/LAZ file whose structure is damaged (see :func:`check_las_file`)."""
@@ -115,6 +122,8 @@ class Tile:
     def __init__(self, path: str | Path) -> None:
         self._path = Path(path)
         self._metadata: dict | None = None
+        #: Points :meth:`read` dropped for lying outside the header bounds.
+        self.dropped_outside_header = 0
 
     # ------------------------------------------------------------------
     # Properties
@@ -155,6 +164,20 @@ class Tile:
         return 0
 
     @property
+    def header_bounds(self) -> tuple[float, float, float, float, float, float] | None:
+        """Return ``(min_x, min_y, min_z, max_x, max_y, max_z)`` from the LAS header, or None.
+
+        What the file says its points span, before (and after) any point is
+        read; :meth:`native_bbox` becomes the extent of the points once read.
+        """
+        for key, val in self.metadata.get("metadata", {}).items():
+            if "readers.las" in key and all(k in val for k in ("minx", "maxx", "minz", "maxz")):
+                return tuple(
+                    float(val[k]) for k in ("minx", "miny", "minz", "maxx", "maxy", "maxz")
+                )
+        return None
+
+    @property
     def native_bbox(self) -> tuple[float, float, float, float]:
         """Return ``(min_x, min_y, max_x, max_y)`` in the native CRS.
 
@@ -171,6 +194,26 @@ class Tile:
             if "readers.las" in key and "minx" in val:
                 return (val["minx"], val["miny"], val["maxx"], val["maxy"])
         raise ValueError(f"Could not extract bounding box from {self._path}")
+
+    def _count_dropped(self, stats: dict) -> None:
+        """Set :attr:`dropped_outside_header` from the stats count after the range filter."""
+        kept = next((d.get("count") for v in stats.values()
+                     for d in v.get("statistic", []) if d.get("name") == "X"), None)  # fmt: skip
+        if kept is None:
+            return
+        total = self.n_points
+        dropped = max(0, total - int(kept))
+        self.dropped_outside_header = dropped
+        if not dropped:
+            return
+        if dropped > MAX_OUTSIDE_HEADER * total:
+            raise ValueError(
+                f"{self._path.name}: {dropped} of {total} points lie outside the header "
+                "bounds; the header is probably wrong (rewrite it, e.g. with "
+                "pdal translate or lasinfo -repair_bb) rather than the points"
+            )
+        logger.warning("%s: dropped %d points outside its header bounds (corrupt records)",
+                       self._path.name, dropped)  # fmt: skip
 
     # ------------------------------------------------------------------
     # Reading
@@ -203,14 +246,23 @@ class Tile:
             PDAL reads any point.
         """
         check_las_file(self._path)  # a damaged LAZ can hang PDAL instead of raising
+        stages: list = [{"type": "readers.las", "filename": str(self._path)}]
+        header = self.header_bounds
+        if header is not None:
+            # Points outside the file's own header bounds are corrupt records
+            # (RIB_A01_2014_laz_7: 87 points at X/Y of +-21,000 km, classes
+            # 28/29, GPS times up to 1e265; four PNOA H29 files). Dropped
+            # before anything else sees them; the count is kept
+            # (dropped_outside_header). The tolerance covers header rounding.
+            x0, y0, _, x1, y1, _ = header
+            t = HEADER_TOLERANCE
+            stages.append({"type": "filters.range",
+                           "limits": f"X[{x0 - t}:{x1 + t}],Y[{y0 - t}:{y1 + t}]"})  # fmt: skip
         # Stats before any reprojection: the native extent of the points,
         # computed in this single pass rather than in a separate full read.
         # Only the coordinates: statistics of every dimension cost a second
         # more per 10 M points and nothing reads them.
-        stages: list = [
-            {"type": "readers.las", "filename": str(self._path)},
-            {"type": "filters.stats", "dimensions": "X,Y,Z"},
-        ]
+        stages.append({"type": "filters.stats", "dimensions": "X,Y,Z"})
         if out_crs:
             stages.append({"type": "filters.reprojection", "out_srs": out_crs})
         if bbox is not None:
@@ -223,6 +275,8 @@ class Tile:
         stats = {k: v for k, v in meta.get("metadata", {}).items() if "filters.stats" in k}
         if stats:
             self.metadata.setdefault("metadata", {}).update(stats)
+        if header is not None:
+            self._count_dropped(stats)
 
         arrays = pipeline.arrays
         if not arrays:

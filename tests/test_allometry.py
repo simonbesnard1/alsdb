@@ -181,7 +181,7 @@ def test_fitted_model_runs_in_compute_biomass(provider, store):
     expected = model({name: group[name][0] for name in ("h50", "h95", "cc")})
     np.testing.assert_array_equal(group["biomass"][0], expected)
     assert np.isfinite(expected).any()
-    runs = group["biomass"].attrs["processing_runs"]["2021"]["configuration"]
+    runs = store.run_record("biomass", 20.0, 2021)["configuration"]
     assert runs["model_id"] == model.model_id and runs["features"] == ["h50", "h95", "cc"]
 
 
